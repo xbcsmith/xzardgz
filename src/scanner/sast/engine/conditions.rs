@@ -26,13 +26,13 @@
 use ast_grep_core::MatchStrictness;
 use ast_grep_core::tree_sitter::LanguageExt;
 use ast_grep_language::SupportLang;
-use regex::RegexBuilder;
 use std::str::FromStr;
 use thiserror::Error;
 
 use crate::scanner::sast::engine::compare::{CompareError, CompareOptions, eval_comparison};
 use crate::scanner::sast::engine::pattern::PatternCompiler;
 use crate::scanner::sast::engine::range::{MetavarBindings, RangeWithMetavars};
+use crate::scanner::sast::engine::regex_limits::build_regex_cached;
 use crate::scanner::sast::rule::ir::{Condition, MetavarId};
 
 // ---------------------------------------------------------------------------
@@ -106,8 +106,10 @@ pub enum ConditionError {
 /// the anchored regex `^(?:regex_str)$` (when `not` is false), or when it
 /// does NOT match (when `not` is true).
 ///
-/// Both NFA size and DFA size limits are set to 10 MiB to bound ReDoS risk,
-/// matching the limits used by `RegexModeScanner`.
+/// The regex is compiled through the shared size-limited builder in
+/// [`crate::scanner::sast::engine::regex_limits`] (10 MiB NFA and DFA limits)
+/// and memoised by pattern text, so repeated evaluation across ranges does not
+/// recompile it.
 ///
 /// # Arguments
 ///
@@ -147,11 +149,8 @@ pub fn eval_metavar_regex(
     bindings: &MetavarBindings,
 ) -> Result<bool, ConditionError> {
     let anchored = format!("^(?:{regex_str})$");
-    let re = RegexBuilder::new(&anchored)
-        .size_limit(10_485_760)
-        .dfa_size_limit(10_485_760)
-        .build()
-        .map_err(|e| ConditionError::RegexCompile(e.to_string()))?;
+    let re =
+        build_regex_cached(&anchored).map_err(|e| ConditionError::RegexCompile(e.to_string()))?;
     let binding = bindings
         .get(metavar)
         .ok_or_else(|| ConditionError::UnboundMetavar(metavar.to_string()))?;

@@ -98,13 +98,50 @@ Two modes are supported:
 
 Conversion of bound text to `f64` follows the `CompareOptions`:
 
-1. If `strip` is `true`, trailing alphabetic characters and ASCII whitespace are
-   removed from the right end of the text (e.g. `"1024k"` becomes `"1024"`).
+0. `base` is validated first; a value outside `2..=36` returns
+   `CompareError::UnsupportedConstruct` (see Robustness Limits).
+1. If `strip` is `true`, the text is normalised in this order:
+   1. surrounding ASCII whitespace is trimmed;
+   2. one trailing Rust numeric suffix (`u8`..`u128`, `usize`, `i8`..`i128`,
+      `isize`, `f32`, `f64`) is removed when it follows a digit or `_` and its
+      leading letter is not a digit in the active base (so `f32` is kept as hex
+      digits under `base: 16`); underscores directly before the suffix
+      (`2048_u32`) are dropped;
+   3. trailing alphabetic characters and ASCII whitespace that are not digits in
+      the active base are removed (`"1024k"` becomes `"1024"`; under `base: 16`
+      `"ff"` is left intact);
+   4. underscores between digits are removed (`1_024` becomes `1024`); a
+      leading, trailing, or otherwise unpaired underscore is a `TypeMismatch`.
 2. If `base` is `Some(b)`, the text is parsed as a signed integer in base `b`
    via `i64::from_str_radix`, then cast to `f64`.
 3. Otherwise the text is parsed as a decimal float via `str::parse::<f64>()`.
+   Non-finite results (`inf`, `nan`, `1e999`) are rejected.
 
-Failure at any step returns `CompareError::TypeMismatch`.
+Failure at any step returns `CompareError::TypeMismatch`. Without `strip`,
+suffixes and underscores are not interpreted (`"2048u32"` is a `TypeMismatch`).
+
+### Robustness Limits
+
+The expression and options come from rule YAML, so `metavariable-comparison`
+must not behave as a general eval or crash the scan:
+
+| Limit                             | Value / behaviour                                       |
+| --------------------------------- | ------------------------------------------------------- |
+| `MAX_EXPR_CHARS`                  | 4096 characters; longer is `UnsupportedConstruct`       |
+| `MAX_NOT_DEPTH`                   | 64 chained `not`; more is `UnsupportedConstruct`        |
+| `not` parsing                     | Iterative, so no stack growth regardless of the cap     |
+| Numeric literal overflowing `f64` | `UnsupportedConstruct`                                  |
+| `base` outside `2..=36`           | `UnsupportedConstruct` from `validate_options` and eval |
+| Division / any arithmetic         | `UnsupportedConstruct` (outside grammar)                |
+| Evaluation order                  | Full syntax validation before any metavar is resolved   |
+
+`validate_options(base)` is public so the rule compatibility gate can reject a
+bad `base` at rule compile time. `i64::from_str_radix` and `char::is_digit`
+panic for a radix outside `2..=36`; the base is validated both up front in
+`eval_comparison` and again inside `resolve_to_f64` (defence in depth).
+
+Division by zero cannot occur: `/` is rejected by the lexer, which the
+`test_eval_comparison_division_by_zero_returns_unsupported_construct` test pins.
 
 ### Operator Precedence
 
@@ -120,7 +157,8 @@ uses as a reference.
 
 ## Error Handling
 
-`CompareError` has three variants:
+`CompareError` has three variants (the robustness limits above reuse
+`UnsupportedConstruct` so downstream exhaustive matches are unaffected):
 
 | Variant                | Meaning                                        | Caller action  |
 | ---------------------- | ---------------------------------------------- | -------------- |
@@ -145,6 +183,18 @@ The test suite in `compare.rs` covers all 16 required cases:
 - `UnsupportedConstruct` for division, addition, and parentheses
 - `validate_comparison` accepting a valid expression
 - `validate_comparison` rejecting an arithmetic expression
+
+Robustness tests added later cover: base validation (`validate_options`, eval
+with bases 0, 1, 37, `u32::MAX`, with and without `strip`), base 36, the `not`
+depth cap (at and over the limit), 1000-`not` input not overflowing the stack,
+expression length limits, huge numeric literals, non-finite bound text, syntax
+errors taking precedence over unbound metavariables, division by zero, `strip`
+with Rust suffixes / underscores / hex digits, and a deterministic xorshift64
+test generating 2000 expressions (valid tokens, garbage, nested `not`, huge
+numbers, bad bases). It asserts via `catch_unwind` that nothing panics, that
+results are deterministic, that every result is a `bool` or a typed error, that
+a validated syntax error is always the reported error, and that an invalid base
+is always an error.
 
 The updated `range.rs` test suite verifies that `MetavarValue` bindings compare
 correctly in `intersect`, `union`, and the `RangeWithMetavars` struct.

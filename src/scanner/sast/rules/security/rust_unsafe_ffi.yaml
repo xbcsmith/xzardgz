@@ -15,11 +15,7 @@ rules:
       confidence: LOW
       category: security
       license: Apache-2.0
+      source-rule-url: https://github.com/xbcsmith/xzardgz/blob/main/src/scanner/sast/rules/security/rust_unsafe_ffi.yaml
       technology:
         - rust
-    patterns:
-      - pattern: |
-          unsafe { $FUNC($ARGS) }
-      - pattern-not: |
-          // SAFETY: $JUSTIFICATION
-          unsafe { $FUNC($ARGS) }
+    pattern: unsafe { $FUNC(...) }

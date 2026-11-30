@@ -323,6 +323,24 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // From<SastError>
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_sast_error_from_converts_to_pipeline_scanner_with_message() {
+        use crate::scanner::sast::error::SastError;
+        let sast = SastError::RegexCompile {
+            rule_id: "my-rule".to_string(),
+            cause: "unclosed group".to_string(),
+        };
+        let expected_inner = sast.to_string();
+        let err: PipelineError = sast.into();
+        assert!(matches!(err, PipelineError::Scanner(_)));
+        assert!(err.to_string().contains(&expected_inner));
+        assert!(err.to_string().contains("my-rule"));
+    }
+
+    // ------------------------------------------------------------------
     // From<ConfigError>
     // ------------------------------------------------------------------
 

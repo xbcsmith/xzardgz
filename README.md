@@ -26,6 +26,13 @@ and `security-review`.
   credentials.
 - **Prompt management**: Export, validate, inspect, and render prompt templates.
 - **MCP integration**: Validate MCP servers and inspect exposed tools.
+- **SAST scanning**: Structural static analysis built on `ast-grep-core`. It
+  evaluates a Semgrep-dialect YAML rule subset (Rust, plus AST-free `regex` and
+  `generic` modes) and ships builtin crypto and security rulesets. Output is
+  JSON, SARIF 2.1.0, or CycloneDX 1.7.
+- **Ruleset acquisition**: Optional external rulesets are fetched only by an
+  explicit `ruleset sync`, pinned to a commit or digest, and gated by a
+  deny-by-default licence policy. Scans themselves are offline.
 
 ## Installation
 
@@ -86,6 +93,13 @@ xzardgz scan --repository . --output .xzardgz/scan/scan.json
 xzardgz plugin list
 ```
 
+1. Run a SAST scan with the builtin rulesets:
+
+```bash
+xzardgz sast scan . --format sarif --output sast.sarif
+xzardgz sast scan . --ruleset builtin:crypto --severity high
+```
+
 ## Commands
 
 ### `run`
@@ -102,6 +116,18 @@ Runs repository scanning only and writes a structured scan artifact.
 
 Lists plugins, shows plugin schemas, validates plugin configuration, and runs a
 plugin against a workspace or scan artifact.
+
+### `sast`
+
+Scans a directory tree with the structural SAST engine and writes findings as
+JSON, SARIF, or CycloneDX. Rulesets come from a four-level offline search path
+with the builtin crypto and security rulesets as the fallback.
+
+### `ruleset`
+
+Lists, syncs, checks, and assesses external SAST ruleset sources. Fetching
+happens only here, and bundles that fail the licence policy are never loaded
+into a scan.
 
 ### `watch`
 
@@ -138,6 +164,7 @@ configuration sections. The example file is
 - [Architecture](docs/explanation/architecture.md)
 - [CLI Reference](docs/reference/cli.md)
 - [Configuration Reference](docs/reference/configuration.md)
+- [Supply SAST Rulesets](docs/how-to/supply_sast_rulesets.md)
 - [Workflow Format](docs/reference/workflow_format.md)
 
 ## Development

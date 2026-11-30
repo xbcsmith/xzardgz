@@ -17,6 +17,7 @@ rules:
       confidence: HIGH
       category: security
       license: Apache-2.0
+      source-rule-url: https://github.com/xbcsmith/xzardgz/blob/main/src/scanner/sast/rules/security/rust_reqwest_invalid_hostnames.yaml
       technology:
         - rust
         - reqwest

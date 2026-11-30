@@ -10,6 +10,7 @@
 use crate::scanner::sast::rule::metadata::{RuleMetadata, Severity, StringOrVec};
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value as YamlValue;
+use std::collections::BTreeMap;
 
 // ---------------------------------------------------------------------------
 // Top-level file and rule types
@@ -45,12 +46,12 @@ pub struct RuleFile {
 /// A single rule in Semgrep YAML dialect.
 ///
 /// Exactly one of `pattern`, `patterns`, `pattern_either`, or `pattern_regex`
-/// should be present at the rule root. The compatibility gate enforces this
+/// should be present at the rule root. `rule::parse::compile_rule` enforces this
 /// constraint during compilation; at the schema level all fields are optional
 /// so that invalid YAML still deserializes for diagnostic purposes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleSchema {
-    /// Unique rule identifier. Must match `^[a-zA-Z0-9._/-]+$`.
+    /// Unique rule identifier. Must match `^[a-zA-Z0-9._-]+$` (enforced by `rule::parse`).
     pub id: String,
 
     /// Human-readable message shown when the rule fires.
@@ -129,6 +130,17 @@ pub struct RuleSchema {
     /// Per-rule engine options block (preserved verbatim, not evaluated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<YamlValue>,
+
+    // --- Unmodelled root keys ----------------------------------------------
+    /// Root-level keys that are not modelled above.
+    ///
+    /// Captured so that `rule::parse` can reject constructs that are only
+    /// legal inside `patterns:` (`pattern-not`, `pattern-inside`,
+    /// `metavariable-*`, `focus-metavariable`, ...) when they appear at the
+    /// rule root, instead of silently dropping them. Other unknown keys are
+    /// tolerated and ignored.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, YamlValue>,
 }
 
 // ---------------------------------------------------------------------------
@@ -201,8 +213,9 @@ pub struct MetavarComparisonCondition {
 /// `pattern-inside`, an inner `pattern-either`, or a `pattern-regex`) and
 /// optionally negation clauses, metavariable conditions, and focus directives.
 ///
-/// The compatibility gate inspects [`metavariable_analysis`] and
-/// [`pattern_propagators`] to detect unsupported constructs.
+/// The compatibility gate inspects [`metavariable_analysis`],
+/// [`pattern_propagators`], and every pattern string to detect unsupported
+/// constructs.
 ///
 /// [`metavariable_analysis`]: PatternTerm::metavariable_analysis
 /// [`pattern_propagators`]: PatternTerm::pattern_propagators
@@ -281,9 +294,9 @@ pub struct PatternTerm {
 
     /// Dataflow analysis condition on a bound metavariable (gated construct).
     ///
-    /// Presence triggers [`SkipReason::MetavarAnalysis`].
+    /// Presence triggers [`SkipReason::MetavariableAnalysis`].
     ///
-    /// [`SkipReason::MetavarAnalysis`]: crate::scanner::sast::error::SkipReason::MetavarAnalysis
+    /// [`SkipReason::MetavariableAnalysis`]: crate::scanner::sast::error::SkipReason::MetavariableAnalysis
     #[serde(
         rename = "metavariable-analysis",
         default,
@@ -445,5 +458,44 @@ rules:
         // SAFETY: YAML contains focus-metavariable; None would be a parse bug.
         let focus = term.focus_metavariable.unwrap();
         assert_eq!(focus.as_slice(), &["$X", "$Y"]);
+    }
+
+    #[test]
+    fn test_rule_schema_captures_misplaced_root_keys_in_extra() {
+        let yaml = r#"
+rules:
+  - id: r
+    message: m
+    languages: [rust]
+    severity: INFO
+    pattern: "foo()"
+    pattern-not: "bar()"
+"#;
+        // SAFETY: static YAML is valid; failure indicates a deserialization bug.
+        let file: RuleFile = serde_yaml::from_str(yaml).unwrap();
+        assert!(file.rules[0].extra.contains_key("pattern-not"));
+        assert!(file.rules[0].pattern.is_some());
+    }
+
+    #[test]
+    fn test_rule_schema_extra_is_empty_for_modelled_keys_only() {
+        // SAFETY: static YAML is valid; failure indicates a deserialization bug.
+        let file: RuleFile = serde_yaml::from_str(minimal_rule_yaml()).unwrap();
+        assert!(file.rules[0].extra.is_empty());
+    }
+
+    #[test]
+    fn test_rule_schema_unknown_severity_does_not_fail_parse() {
+        let yaml = r#"
+rules:
+  - id: r
+    message: m
+    languages: [rust]
+    severity: NOTICE
+    pattern: "foo()"
+"#;
+        // SAFETY: static YAML is valid; failure indicates a deserialization bug.
+        let file: RuleFile = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(file.rules[0].severity, Severity::Warning);
     }
 }

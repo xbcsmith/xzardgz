@@ -89,48 +89,7 @@ impl ScoringInput for SastScanResult {
     ///
     /// A `Vec<ScoringSignal>` with at most one entry per match.
     fn signals(&self) -> Vec<ScoringSignal> {
-        let mut signals = Vec::new();
-
-        for m in &self.matches {
-            let is_violation = match &m.metadata.cwe {
-                Some(cwes) => {
-                    m.severity == Severity::Error
-                        && cwes.iter().any(|c| VIOLATION_CWES.contains(&c.as_str()))
-                }
-                None => false,
-            };
-
-            if is_violation {
-                let cwe_str = m
-                    .metadata
-                    .cwe
-                    .as_deref()
-                    .map(|cwes| cwes.join(", "))
-                    .unwrap_or_default();
-                signals.push(ScoringSignal::AbsoluteViolation {
-                    reason: format!("SAST [{}]: {}", m.rule_id, cwe_str),
-                });
-                continue;
-            }
-
-            match m.confidence {
-                Confidence::High => {
-                    signals.push(ScoringSignal::Positive {
-                        label: format!("high-confidence sast match: {}", m.rule_id),
-                        weight: 0.3,
-                    });
-                }
-                Confidence::Low => {
-                    signals.push(ScoringSignal::Negative {
-                        label: format!("low-confidence sast match: {}", m.rule_id),
-                        weight: 0.2,
-                    });
-                }
-                Confidence::Medium | Confidence::Unknown => {}
-            }
-        }
-
-        signals
+        self.matches.iter().filter_map(signal_for_match).collect()
     }
 
     /// Returns a compact human-readable context string for AI prompt
@@ -174,6 +133,84 @@ impl ScoringInput for SastScanResult {
     /// Returns `"sast_scan"`.
     fn plugin_name(&self) -> &str {
         "sast_scan"
+    }
+}
+
+/// Maps a single [`SastMatch`] to its scoring signal, if it has one.
+///
+/// This is the single source of truth for SAST signal derivation. It is used
+/// by [`SastScanResult`] (the `sast_scan` plugin) and by the `security_review`
+/// SAST pre-pass so both plugins score a match identically.
+///
+/// Rules, evaluated in order:
+///
+/// 1. `severity == Error` AND `metadata.cwe` contains `CWE-326`, `CWE-327`, or
+///    `CWE-328`: [`ScoringSignal::AbsoluteViolation`] with reason
+///    `"SAST [{rule_id}]: {cwes}"`.
+/// 2. `confidence == High`: [`ScoringSignal::Positive`] with weight `0.3`.
+/// 3. `confidence == Low`: [`ScoringSignal::Negative`] with weight `0.2`.
+/// 4. `confidence == Medium` or `Unknown`: no signal.
+///
+/// # Arguments
+///
+/// * `m` - The SAST match to inspect.
+///
+/// # Returns
+///
+/// `Some(signal)` when the match carries a signal, otherwise `None`.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use std::path::PathBuf;
+/// use xzardgz::plugins::sast_scan::scoring::signal_for_match;
+/// use xzardgz::scanner::sast::match_model::{MatchSnippet, Position, SastMatch};
+/// use xzardgz::scanner::sast::rule::metadata::{Confidence, RuleMetadata, Severity};
+///
+/// let pos = Position { line: 1, col: 0, byte: 0 };
+/// let m = SastMatch {
+///     rule_id: "rust-md5-usage".to_string(),
+///     ruleset_id: String::new(),
+///     message: "MD5 is broken".to_string(),
+///     severity: Severity::Warning,
+///     confidence: Confidence::High,
+///     path: PathBuf::from("src/lib.rs"),
+///     start: pos.clone(),
+///     end: pos,
+///     snippet: MatchSnippet {
+///         text: "md5::compute(x)".to_string(),
+///         context_before: vec![],
+///         context_after: vec![],
+///     },
+///     metavariables: BTreeMap::new(),
+///     metadata: RuleMetadata::default(),
+///     fingerprint: "fp".to_string(),
+///     fix: None,
+/// };
+/// let signal = signal_for_match(&m).expect("high confidence emits a signal");
+/// assert!(!signal.is_absolute_violation());
+/// ```
+pub fn signal_for_match(m: &SastMatch) -> Option<ScoringSignal> {
+    if let Some(cwes) = &m.metadata.cwe
+        && m.severity == Severity::Error
+        && cwes.iter().any(|c| VIOLATION_CWES.contains(&c.as_str()))
+    {
+        return Some(ScoringSignal::AbsoluteViolation {
+            reason: format!("SAST [{}]: {}", m.rule_id, cwes.join(", ")),
+        });
+    }
+
+    match m.confidence {
+        Confidence::High => Some(ScoringSignal::Positive {
+            label: format!("high-confidence sast match: {}", m.rule_id),
+            weight: 0.3,
+        }),
+        Confidence::Low => Some(ScoringSignal::Negative {
+            label: format!("low-confidence sast match: {}", m.rule_id),
+            weight: 0.2,
+        }),
+        Confidence::Medium | Confidence::Unknown => None,
     }
 }
 
@@ -348,12 +385,11 @@ mod tests {
     // Required scoring integration tests (per src/plugins/AGENTS.md)
     // ------------------------------------------------------------------
 
+    // The required `test_absolute_violation_passes_filter_regardless_of_threshold`
+    // lives in `plugin.rs` because it must exercise the plugin's real
+    // per-finding `retain` path. This test covers the scorer side of it.
     #[test]
-    fn test_absolute_violation_passes_filter_regardless_of_threshold() {
-        // Construct a SastScanResult with one CWE-326 Error-severity match.
-        // Set confidence_threshold effectively to 1.0 so nothing passes on
-        // score alone. Assert the finding is retained because has_violations()
-        // returns true.
+    fn test_sast_scan_result_cwe326_error_scores_has_violations_and_floors_static() {
         let m = make_match(
             "rust-weak-cipher",
             Severity::Error,
@@ -373,12 +409,38 @@ mod tests {
             scoring_result.has_violations(),
             "CWE-326 Error match must register as a violation"
         );
-        // The filter condition: even at threshold=1.0, has_violations() bypasses it.
-        let passes_filter = scoring_result.has_violations() || scoring_result.blended_score >= 1.0;
         assert!(
-            passes_filter,
-            "AbsoluteViolation must bypass the confidence threshold filter"
+            scoring_result.static_score.abs() < f64::EPSILON,
+            "AbsoluteViolation must floor the static score to 0.0"
         );
+    }
+
+    #[test]
+    fn test_signal_for_match_matches_signals_for_single_match_result() {
+        for (severity, confidence, cwe) in [
+            (Severity::Warning, Confidence::High, None),
+            (Severity::Warning, Confidence::Low, None),
+            (Severity::Warning, Confidence::Medium, None),
+            (Severity::Warning, Confidence::Unknown, None),
+            (
+                Severity::Error,
+                Confidence::High,
+                Some(vec!["CWE-328".to_string()]),
+            ),
+        ] {
+            let m = make_match("rule-x", severity, confidence, cwe);
+            let expected: Vec<ScoringSignal> = signal_for_match(&m).into_iter().collect();
+            assert_eq!(make_result_with_match(m).signals(), expected);
+        }
+    }
+
+    #[test]
+    fn test_signal_for_match_cwe_error_without_cwe_list_falls_back_to_confidence() {
+        let m = make_match("rule-x", Severity::Error, Confidence::High, None);
+        assert!(matches!(
+            signal_for_match(&m),
+            Some(ScoringSignal::Positive { .. })
+        ));
     }
 
     #[test]

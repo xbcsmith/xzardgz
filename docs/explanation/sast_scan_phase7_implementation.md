@@ -52,16 +52,30 @@ into a Markdown document with three sections:
 `SastScanPlugin` follows the standard `WorkflowPlugin` execution contract:
 
 ```text
-enabled? -> resolve_rules -> SastEngine::new -> with_rules -> scan
-         -> severity filter -> max_findings cap -> SastScanResult
-         -> ConfidenceScorer::score (ai_score=None in Phase 7)
-         -> threshold filter -> build_sast_markdown_report
-         -> write reports/sast_scan.md -> PluginOutput
+enabled? -> resolve_rules -> SastEngine::new(ctx.config.sast) -> with_rules
+         -> scan -> severity filter -> max_findings cap
+         -> score each match (ConfidenceScorer, ai_score = None)
+         -> scored.retain(has_violations() || blended >= confidence_threshold)
+         -> aggregate SastScanResult -> build_sast_markdown_report
+         -> write sast_scan.md plus requested json / sarif / cyclonedx files
+         -> PluginOutput
 ```
+
+The confidence filter is per finding and uses the exact `retain` shape from
+`src/plugins/AGENTS.md`. When every match falls below the threshold the plugin
+still writes a report with zero matches, and the summary states how many matches
+were dropped. `report_formats` is honoured: `json` writes `sast_scan.json` (the
+serialised matches), `sarif` writes `sast_scan.sarif`, and `cyclonedx` writes
+`sast_scan.cdx.json`; unknown values add a diagnostic and are skipped. All files
+are listed in `written_files` and `report_paths`.
+
+`PluginOutput` has no report-body field, so `summary` is a one-line digest and
+the Markdown is read from the `markdown` report path. One `PluginFinding` per
+retained match is added to `findings`, and `risk_band` is set from them.
 
 Soft failures (`PluginOutput::failure`) are returned for all recoverable errors
 (rule resolution, engine construction, scan failure, I/O). The plugin does not
-perform any AI provider calls in Phase 7.
+make AI provider calls.
 
 ### Registry (`registry.rs`)
 
@@ -79,16 +93,18 @@ that trigger each one, and the filter logic used in `run()`.
 
 ## Tests Added
 
-### `scoring.rs` (10 tests)
+### `scoring.rs`
 
 - `test_sast_scan_result_high_confidence_emits_positive_signal`
 - `test_sast_scan_result_low_confidence_emits_negative_signal`
 - `test_sast_scan_result_medium_confidence_emits_no_signal`
 - `test_sast_scan_result_cwe327_error_emits_absolute_violation`
 - `test_sast_scan_result_cwe327_warning_does_not_emit_absolute_violation`
+- `test_sast_scan_result_cwe326_error_scores_has_violations_and_floors_static`
+- `test_signal_for_match_matches_signals_for_single_match_result`
+- `test_signal_for_match_cwe_error_without_cwe_list_falls_back_to_confidence`
 - `test_sast_scan_result_plugin_name_is_sast_scan`
 - `test_sast_scan_result_context_for_ai_contains_match_count`
-- `test_absolute_violation_passes_filter_regardless_of_threshold`
 - `test_ai_confidence_weight_shifts_blended_score`
 - `test_ai_analysis_disabled_yields_none_ai_score_and_blended_equals_static`
 
@@ -100,26 +116,24 @@ that trigger each one, and the filter logic used in `run()`.
 - `test_build_sast_markdown_report_metavariables_appear_when_present`
 - `test_build_sast_markdown_report_error_severity_appears_before_warning`
 
-### `plugin.rs` (8 tests)
+### `plugin.rs`
 
-- `test_sast_scan_plugin_name_returns_sast_scan`
-- `test_sast_scan_plugin_supported_formats_includes_markdown_json_sarif`
-- `test_sast_scan_plugin_required_tool_access_is_read_only`
-- `test_severity_passes_threshold_error_passes_warning_threshold`
-- `test_severity_passes_threshold_info_does_not_pass_warning_threshold`
-- `test_severity_passes_threshold_info_passes_info_threshold`
-- `test_severity_passes_threshold_warning_does_not_pass_error_threshold`
-- `test_severity_passes_threshold_unknown_string_defaults_to_warning`
+- `test_absolute_violation_passes_filter_regardless_of_threshold` - runs the
+  plugin with `confidence_threshold = 1.0` on a `Des::new` fixture (Error,
+  CWE-327) and asserts the finding is retained with static score `0.0`.
+- `test_sast_scan_plugin_run_on_fixture_workspace_report_has_rule_id_and_message`
+- `test_sast_scan_plugin_run_low_confidence_match_below_threshold_is_dropped_but_report_written`
+- `test_sast_scan_plugin_run_low_confidence_match_at_default_threshold_is_retained`
+- `test_sast_scan_plugin_run_with_json_and_sarif_formats_writes_both_files`
+- `test_sast_scan_plugin_run_with_default_formats_writes_json_not_sarif`
+- `test_sast_scan_plugin_run_with_unsupported_format_adds_diagnostic`
+- `test_sast_scan_plugin_run_honours_sast_engine_config_from_context`
 - `test_sast_scan_plugin_run_disabled_returns_success`
-- `test_sast_scan_plugin_run_on_fixture_workspace_produces_markdown_report`
+- static metadata tests and the `severity_passes_threshold` tests
 
 ## Limitations and Follow-up
 
-- Phase 7 does not write JSON or SARIF reports. These formats are listed in
-  `supported_formats()` for forward compatibility and will be implemented in a
-  follow-up phase.
-- The AI score leg is wired but always receives `None` in Phase 7. Set
+- The AI score leg is wired but always receives `None`. Set
   `ai_analysis_enabled: true` and wire a real provider call to activate it.
-- The `sast_scan` plugin does not yet emit `PluginFinding` objects. The
-  `PluginOutput::add_finding` path and risk band computation will be added when
-  the SARIF output format is implemented.
+- The plugin uses `SastEngine::scan` on the whole repository directory; scoped
+  scanning of specific files is not used yet.

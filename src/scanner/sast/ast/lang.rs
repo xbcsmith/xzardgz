@@ -6,6 +6,7 @@
 //! directly on raw file bytes.
 
 use ast_grep_language::SupportLang;
+use std::io::Read;
 use std::path::Path;
 
 // ---------------------------------------------------------------------------
@@ -35,6 +36,54 @@ pub enum Language {
     Regex,
     /// Generic text scanning mode.  No AST parsing.
     Generic,
+}
+
+// ---------------------------------------------------------------------------
+// Shebang helpers
+// ---------------------------------------------------------------------------
+
+/// Maximum number of bytes read from an extensionless file when probing for a
+/// shebang.
+pub const SHEBANG_PROBE_BYTES: u64 = 256;
+
+/// Read at most `limit` bytes from the start of `path`.
+///
+/// Returns `None` if the file cannot be opened or read.
+fn read_prefix(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Return `true` if the first line of `text` is a shebang naming a Rust
+/// interpreter or runner.
+///
+/// Recognised interpreter names (the final path component, or the program
+/// after `env` and any `-S` flag): `rust-script`, `cargo`, `cargo-script`,
+/// `rust`, `rustc`.
+fn is_rust_shebang(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("#!") else {
+        return false;
+    };
+    let first_line = rest.lines().next().unwrap_or("");
+    let mut words = first_line.split_whitespace();
+    let Some(program) = words.next() else {
+        return false;
+    };
+    let base = |p: &str| p.rsplit('/').next().unwrap_or("").to_string();
+    let mut name = base(program);
+    if name == "env" {
+        // Skip env flags such as `-S`, then take the program name.
+        name = words
+            .find(|w| !w.starts_with('-'))
+            .map(base)
+            .unwrap_or_default();
+    }
+    matches!(
+        name.as_str(),
+        "rust-script" | "cargo" | "cargo-script" | "rust" | "rustc"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -77,14 +126,24 @@ impl Language {
     ///
     /// The detection strategy is applied in this order:
     ///
-    /// 1. If the path has a file extension, attempt [`Language::from_extension`].
-    /// 2. If the path has no extension, read the first 64 bytes of the file
-    ///    and check for a shebang that names a Rust interpreter
-    ///    (`/usr/bin/env rust` or `/usr/bin/rust`).
-    /// 3. Default to [`Language::Generic`] if nothing matched.
+    /// 1. If the path has a file extension, attempt [`Language::from_extension`]
+    ///    (case-insensitive). A path whose extension is present but not
+    ///    recognised is [`Language::Generic`]; the shebang is not consulted.
+    /// 2. If the path has no extension, read at most the first
+    ///    [`SHEBANG_PROBE_BYTES`] (256) bytes of the file and check whether the
+    ///    first line is a shebang that names a Rust interpreter or runner
+    ///    (`rust-script`, `cargo` / `cargo-script`, `rust`, or `rustc`, either
+    ///    directly or via `/usr/bin/env`). The probe is decoded lossily, so a
+    ///    multi-byte UTF-8 sequence cut by the 256-byte boundary does not
+    ///    prevent detection.
+    /// 3. Default to [`Language::Generic`] if nothing matched. This includes
+    ///    extensionless files without a Rust shebang and files that cannot be
+    ///    read.
     ///
     /// IO errors during shebang detection are silently ignored and cause the
-    /// function to fall through to the `Generic` default.
+    /// function to fall through to the `Generic` default. Only the Rust AST and
+    /// the Regex/Generic text modes exist in this engine, so no other shebang
+    /// is recognised.
     ///
     /// # Arguments
     ///
@@ -102,6 +161,8 @@ impl Language {
     /// use xzardgz::scanner::sast::ast::lang::Language;
     ///
     /// assert_eq!(Language::from_path(Path::new("src/main.rs")), Language::Rust);
+    /// assert_eq!(Language::from_path(Path::new("SRC/MAIN.RS")), Language::Rust);
+    /// assert_eq!(Language::from_path(Path::new("script.py")), Language::Generic);
     /// ```
     #[must_use]
     pub fn from_path(path: &Path) -> Self {
@@ -114,18 +175,11 @@ impl Language {
             return Language::Generic;
         }
 
-        // No extension: attempt shebang detection.
-        if let Ok(bytes) = std::fs::read(path) {
-            let prefix = &bytes[..64.min(bytes.len())];
-            if let Ok(text) = std::str::from_utf8(prefix)
-                && text.starts_with("#!")
-            {
-                // `lines()` on a non-empty string always yields at least one item.
-                let first_line = text.lines().next().unwrap_or("");
-                if first_line.contains("/usr/bin/env rust") || first_line.contains("/usr/bin/rust")
-                {
-                    return Language::Rust;
-                }
+        // No extension: attempt shebang detection on a bounded prefix.
+        if let Some(prefix) = read_prefix(path, SHEBANG_PROBE_BYTES) {
+            let text = String::from_utf8_lossy(&prefix);
+            if is_rust_shebang(&text) {
+                return Language::Rust;
             }
         }
 
@@ -273,6 +327,107 @@ mod tests {
         write!(file, "#!/usr/bin/env rust\nfn main() {{}}").expect("write must succeed in tests");
         let lang = Language::from_path(file.path());
         assert_eq!(lang, Language::Rust);
+    }
+
+    fn extensionless_file_with(content: &[u8]) -> tempfile::NamedTempFile {
+        let mut file = tempfile::Builder::new()
+            .prefix("sast_lang_probe_")
+            .suffix("")
+            .tempfile()
+            .expect("tempfile creation must succeed in tests");
+        file.write_all(content)
+            .expect("write must succeed in tests");
+        file
+    }
+
+    #[test]
+    fn test_from_path_rust_script_shebang_detects_rust() {
+        let f = extensionless_file_with(
+            b"#!/usr/bin/env rust-script
+fn main() {}
+",
+        );
+        assert_eq!(Language::from_path(f.path()), Language::Rust);
+        let f = extensionless_file_with(
+            b"#!/usr/bin/env -S cargo +nightly -Zscript
+",
+        );
+        assert_eq!(Language::from_path(f.path()), Language::Rust);
+    }
+
+    #[test]
+    fn test_from_path_non_rust_shebang_defaults_to_generic() {
+        let f = extensionless_file_with(
+            b"#!/bin/sh
+echo rust
+",
+        );
+        assert_eq!(Language::from_path(f.path()), Language::Generic);
+        let f = extensionless_file_with(
+            b"#!/usr/bin/env python3
+",
+        );
+        assert_eq!(Language::from_path(f.path()), Language::Generic);
+    }
+
+    #[test]
+    fn test_from_path_shebang_with_multibyte_char_split_at_probe_boundary_detects_rust() {
+        // Place a 3-byte UTF-8 character so that it straddles byte 256, then
+        // confirm the lossy decode of the cut prefix still allows detection.
+        let mut content = b"#!/usr/bin/env rust-script
+// "
+        .to_vec();
+        while content.len() < 255 {
+            content.push(b'a');
+        }
+        content.extend_from_slice("\u{20AC}".as_bytes()); // bytes 255..258
+        content.extend_from_slice(b"\nfn main() {}\n");
+        let f = extensionless_file_with(&content);
+        assert_eq!(Language::from_path(f.path()), Language::Rust);
+    }
+
+    #[test]
+    fn test_from_path_invalid_utf8_after_shebang_line_still_detects_rust() {
+        let mut content = b"#!/usr/bin/rust\n".to_vec();
+        content.extend_from_slice(&[0xff, 0xfe, 0xfd]);
+        let f = extensionless_file_with(&content);
+        assert_eq!(Language::from_path(f.path()), Language::Rust);
+    }
+
+    #[test]
+    fn test_from_path_only_reads_probe_prefix_of_large_file() {
+        // A shebang beyond the 256-byte probe is not a shebang at all; a large
+        // file of non-shebang content stays Generic without being fully read.
+        let mut content = vec![b'x'; 1_000_000];
+        content.extend_from_slice(b"\n#!/usr/bin/rust\n");
+        let f = extensionless_file_with(&content);
+        assert_eq!(Language::from_path(f.path()), Language::Generic);
+    }
+
+    #[test]
+    fn test_from_path_uppercase_extension_detects_rust() {
+        assert_eq!(
+            Language::from_path(Path::new("lib/MAIN.RS")),
+            Language::Rust
+        );
+        assert_eq!(Language::from_path(Path::new("lib/mod.Rs")), Language::Rust);
+    }
+
+    #[test]
+    fn test_from_path_uppercase_unknown_extension_defaults_to_generic() {
+        assert_eq!(Language::from_path(Path::new("a.PY")), Language::Generic);
+    }
+
+    #[test]
+    fn test_is_rust_shebang_requires_leading_shebang() {
+        assert!(!is_rust_shebang(
+            "rust-script
+"
+        ));
+        assert!(!is_rust_shebang(""));
+        assert!(!is_rust_shebang("#!\n"));
+        assert!(is_rust_shebang("#!/usr/bin/env rust\n"));
+        assert!(is_rust_shebang("#!/usr/bin/env rustc"));
     }
 
     #[test]

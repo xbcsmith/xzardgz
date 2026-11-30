@@ -112,14 +112,22 @@ pub struct SastScanConfig {
 
     /// Output format(s) produced by the scan.
     ///
-    /// Accepted values: `"json"`, `"sarif"`, `"cyclonedx"`. Default: `["json"]`.
+    /// Accepted values: `"json"` (`sast_scan.json`, the serialised matches),
+    /// `"sarif"` (`sast_scan.sarif`), and `"cyclonedx"` (`sast_scan.cdx.json`).
+    /// The Markdown report `sast_scan.md` is always written; listing
+    /// `"markdown"` is accepted and has no further effect. Unknown values add
+    /// a diagnostic warning and are skipped. Default: `["json"]`.
     #[serde(default = "default_report_formats")]
     pub report_formats: Vec<String>,
 
     /// Weight of the AI confidence score in the blended result (`[0.0, 1.0]`).
     ///
     /// At `0.0` the AI score has no effect. At `1.0` only the AI score is used.
-    /// Clamped to `[0.0, 1.0]` at blend time. Default: `0.5`.
+    /// Clamped to `[0.0, 1.0]` at blend time.
+    ///
+    /// Default: `0.5`, the same default every other scoring plugin uses
+    /// (`technical_review`, `security_review`). It has no effect while
+    /// `ai_analysis_enabled` is `false`, which is the default for this plugin.
     #[serde(default = "default_ai_confidence_weight")]
     pub ai_confidence_weight: f64,
 
@@ -131,7 +139,8 @@ pub struct SastScanConfig {
     pub ai_analysis_enabled: bool,
 
     /// Minimum blended confidence score required for the scan result to be
-    /// included in the final report. Findings that triggered an
+    /// included in the final report. The threshold is applied per finding
+    /// (each match is scored on its own). Findings that triggered an
     /// `AbsoluteViolation` bypass this threshold. Default: `0.5`.
     #[serde(default = "default_confidence_threshold")]
     pub confidence_threshold: f64,

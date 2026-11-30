@@ -11,15 +11,22 @@
 //! 2. Check whether the plugin is enabled; return early if not.  When
 //!    enabled, resolve OSV vulnerability context if `osv_enabled` and
 //!    `dependency_scanning` are both `true`.
+//!    When `sast_enabled` is `true`, a synchronous SAST pre-pass also runs
+//!    first (see below); it needs no AI provider.
 //! 3. Use [`SecurityFilePrioritizer`] to select the most relevant files.
 //! 4. Determine active [`SecurityCategory`] list from config flags.
 //! 5. Build system and user prompts.
 //! 6. Build an [`AgentSession`] via [`PluginContext::build_agent_session`];
 //!    fail immediately with [`PipelineError::Provider`] if the provider does
 //!    not support tool calling.
-//! 7. Run the agent session with the user prompt.
-//! 8. Parse the JSON response into [`SecurityReviewFinding`]s.
-//! 9. Filter by confidence threshold.
+//! 7. Run the agent session with the user prompt. This step is skipped
+//!    entirely (no provider call, no tool-support check) in SAST-only mode,
+//!    i.e. when `sast_enabled` is `true` and `ai_analysis_enabled` is `false`.
+//! 8. Parse the JSON response into [`SecurityReviewFinding`]s and merge them
+//!    with the SAST findings (SAST findings first, so they survive the
+//!    `max_findings` cap ahead of AI findings).
+//! 9. Score every finding with [`ConfidenceScorer`] and filter by confidence
+//!    threshold (`AbsoluteViolation` findings bypass it).
 //! 10. Filter by severity threshold.
 //! 11. Cap findings at `max_findings`.
 //! 12. Compute the overall [`RiskBand`].
@@ -28,6 +35,18 @@
 //! 14. If `fail_on_critical` is set and critical findings are present, set
 //!     `output.completed = false` to signal failure.
 //! 15. Return a [`PluginOutput`] with report paths and risk band.
+//!
+//! # SAST pre-pass
+//!
+//! When `sast_enabled` is `true`, [`run_sast_prepass`] builds a
+//! [`SastEngine`] from `ctx.config.sast` (so the user's `sast:` block applies),
+//! loads `sast_rulesets`, scans the workspace repository directory, and keeps
+//! matches at or above `sast_severity_threshold`. Each match is converted with
+//! [`SecurityReviewFinding::from_sast_match`]; the finding carries the signals
+//! from [`crate::plugins::sast_scan::scoring::signal_for_match`] and is scored
+//! by the same [`ConfidenceScorer`] as AI findings (with no AI leg). The
+//! conversion happens before the strategy split, so single-session and batched
+//! runs report SAST findings identically.
 
 use std::path::PathBuf;
 
@@ -60,6 +79,12 @@ use crate::clients::vuln::osv::scoring::{OsvScore, score_severity};
 #[allow(unused_imports)]
 use crate::clients::vuln::{VulnerabilityQuery, VulnerabilitySource};
 use crate::scanner::scoring::ScoringSignal;
+
+use crate::scanner::sast::SastEngine;
+use crate::scanner::sast::config::SastEngineConfig;
+use crate::scanner::sast::match_model::SastMatch;
+use crate::scanner::sast::rule::metadata::Severity;
+use crate::scanner::sast::rule::resolve::{ResolveConfig, resolve_rules};
 
 use std::sync::Arc;
 
@@ -155,12 +180,20 @@ impl WorkflowPlugin for SecurityReviewPlugin {
 
         // Step 2a: Run SAST pre-pass when sast_enabled is true.
         // The pre-pass is fully deterministic and does not require an AI call.
-        // Its results are folded into the signal list alongside OSV signals.
-        let sast_signals: Vec<ScoringSignal> = if config.sast_enabled {
-            run_sast_prepass(&ctx, &config).await
+        // Each match becomes a SecurityReviewFinding carrying its scoring
+        // signals; these are merged with the AI findings before scoring.
+        let sast_findings: Vec<SecurityReviewFinding> = if config.sast_enabled {
+            run_sast_prepass(&ctx, &config)
+                .iter()
+                .map(SecurityReviewFinding::from_sast_match)
+                .collect()
         } else {
-            vec![]
+            Vec::new()
         };
+
+        // SAST-only mode: the SAST pre-pass is the sole finding source, so no
+        // AI provider call is made.
+        let sast_only = config.sast_enabled && !config.ai_analysis_enabled;
 
         // Step 2b: Resolve OSV vulnerability context when dependency scanning is
         // enabled. The client runs against the public OSV endpoint; no
@@ -230,71 +263,85 @@ impl WorkflowPlugin for SecurityReviewPlugin {
         // BatchedInvestigationRunner; exhausted-batch diagnostics are drained
         // into the plugin context so they appear in the report output and in
         // WatcherResultMessage.diagnostics.
-        let parsed_findings: Vec<SecurityReviewFinding> = match strategy {
-            InvestigationStrategy::SingleSession => {
-                let total_prepass_signals = osv_signals.len() + sast_signals.len();
-                let osv_note_str: Option<String> = if total_prepass_signals == 0 {
-                    None
-                } else {
-                    let mut parts: Vec<String> = Vec::new();
-                    if !osv_signals.is_empty() {
-                        parts.push(format!(
-                            "{} dependency vulnerability signal(s) detected",
-                            osv_signals.len()
-                        ));
-                    }
-                    if !sast_signals.is_empty() {
-                        parts.push(format!(
-                            "{} SAST pre-pass signal(s) detected",
-                            sast_signals.len()
-                        ));
-                    }
-                    Some(format!("Pre-pass signals: {}.", parts.join("; ")))
-                };
-                let user_prompt = build_user_prompt(
-                    &ctx.scan_result,
-                    &prioritized_files,
-                    &categories,
-                    osv_note_str.as_deref(),
-                );
-                let session = ctx.build_agent_session(system_prompt, 8192, turn_budget as usize)?;
-                match session.run(&user_prompt).await {
-                    Ok(content) => parse_ai_response(&content),
-                    Err(e) => {
-                        return Ok(PluginOutput::failure(format!(
-                            "security-review: agent session failed: {e}"
-                        )));
+        let parsed_findings: Vec<SecurityReviewFinding> = if sast_only {
+            tracing::info!(
+                "security-review: ai_analysis_enabled is false with sast_enabled; \
+                 skipping the AI session (SAST-only mode)"
+            );
+            Vec::new()
+        } else {
+            match strategy {
+                InvestigationStrategy::SingleSession => {
+                    let total_prepass_signals = osv_signals.len() + sast_findings.len();
+                    let osv_note_str: Option<String> = if total_prepass_signals == 0 {
+                        None
+                    } else {
+                        let mut parts: Vec<String> = Vec::new();
+                        if !osv_signals.is_empty() {
+                            parts.push(format!(
+                                "{} dependency vulnerability signal(s) detected",
+                                osv_signals.len()
+                            ));
+                        }
+                        if !sast_findings.is_empty() {
+                            parts.push(format!(
+                                "{} SAST pre-pass finding(s) already recorded; do not repeat them",
+                                sast_findings.len()
+                            ));
+                        }
+                        Some(format!("Pre-pass signals: {}.", parts.join("; ")))
+                    };
+                    let user_prompt = build_user_prompt(
+                        &ctx.scan_result,
+                        &prioritized_files,
+                        &categories,
+                        osv_note_str.as_deref(),
+                    );
+                    let session =
+                        ctx.build_agent_session(system_prompt, 8192, turn_budget as usize)?;
+                    match session.run(&user_prompt).await {
+                        Ok(content) => parse_ai_response(&content),
+                        Err(e) => {
+                            return Ok(PluginOutput::failure(format!(
+                                "security-review: agent session failed: {e}"
+                            )));
+                        }
                     }
                 }
-            }
-            InvestigationStrategy::BatchedSession(batch_config) => {
-                let mut scope = InvestigationScope::new();
-                for f in &prioritized_files {
-                    scope.insert(FileMatchEntry::new(f));
+                InvestigationStrategy::BatchedSession(batch_config) => {
+                    let mut scope = InvestigationScope::new();
+                    for f in &prioritized_files {
+                        scope.insert(FileMatchEntry::new(f));
+                    }
+                    let batch_session = SecurityReviewBatchSession {
+                        provider: Arc::clone(&ctx.provider),
+                        system_prompt,
+                        scan_result: ctx.scan_result.clone(),
+                        config: config.clone(),
+                    };
+                    let runner = BatchedInvestigationRunner::new(batch_session, batch_config);
+                    let outcome = runner.run(&scope, turn_budget).await;
+                    // Drain exhausted-batch diagnostics into the plugin context so
+                    // they surface in the plugin's report output and, when run via
+                    // the watcher path, in WatcherResultMessage.diagnostics.
+                    for diag in outcome.diagnostics.entries {
+                        ctx.add_diagnostic(diag);
+                    }
+                    // Parse each batch's raw AI response into typed findings and
+                    // merge them into a single list.
+                    outcome
+                        .findings
+                        .iter()
+                        .flat_map(|raw| parse_ai_response(raw))
+                        .collect()
                 }
-                let batch_session = SecurityReviewBatchSession {
-                    provider: Arc::clone(&ctx.provider),
-                    system_prompt,
-                    scan_result: ctx.scan_result.clone(),
-                    config: config.clone(),
-                };
-                let runner = BatchedInvestigationRunner::new(batch_session, batch_config);
-                let outcome = runner.run(&scope, turn_budget).await;
-                // Drain exhausted-batch diagnostics into the plugin context so
-                // they surface in the plugin's report output and, when run via
-                // the watcher path, in WatcherResultMessage.diagnostics.
-                for diag in outcome.diagnostics.entries {
-                    ctx.add_diagnostic(diag);
-                }
-                // Parse each batch's raw AI response into typed findings and
-                // merge them into a single list.
-                outcome
-                    .findings
-                    .iter()
-                    .flat_map(|raw| parse_ai_response(raw))
-                    .collect()
             }
         };
+
+        // Merge: SAST findings first so deterministic hits are retained ahead
+        // of AI findings when max_findings truncates the list.
+        let mut all_findings = sast_findings;
+        all_findings.extend(parsed_findings);
 
         // Step 8: Score each finding and filter by blended confidence.
         //
@@ -305,6 +352,8 @@ impl WorkflowPlugin for SecurityReviewPlugin {
         let scoring_cfg = ScoringConfig {
             ai_confidence_weight: config.ai_confidence_weight,
             ai_analysis_enabled: config.ai_analysis_enabled,
+            // review_violations stays false: a SAST AbsoluteViolation is a
+            // deterministic rule breach and must reach reviewers unqualified.
             review_violations: false,
         };
         let scorer = ConfidenceScorer::new(scoring_cfg);
@@ -312,10 +361,16 @@ impl WorkflowPlugin for SecurityReviewPlugin {
         let mut scored: Vec<(
             SecurityReviewFinding,
             crate::scanner::scoring::ScoringResult,
-        )> = parsed_findings
+        )> = all_findings
             .into_iter()
             .map(|f| {
-                let ai_score = Some(f.confidence);
+                // SAST findings are deterministic and have no AI leg; AI
+                // findings use the model's self-reported confidence.
+                let ai_score = if f.sast.is_some() {
+                    None
+                } else {
+                    Some(f.confidence)
+                };
                 let result = scorer.score(&f, ai_score);
                 (f, result)
             })
@@ -756,29 +811,55 @@ async fn resolve_osv_signals(
 // SAST pre-pass
 // ---------------------------------------------------------------------------
 
-/// Runs the SAST engine as a synchronous pre-pass and returns scoring signals.
+/// Runs the SAST engine as a synchronous pre-pass and returns the matches.
 ///
-/// Never fails the run; on any error a `tracing::warn!` is emitted and an
-/// empty `Vec` is returned.
+/// The engine is built from a clone of `ctx.config.sast`, so the user's
+/// `sast:` block (timeouts, jobs, file-size and match limits) applies. Rules
+/// come from `config.sast_rulesets`. The workspace repository directory is
+/// scanned and matches below `config.sast_severity_threshold` are dropped.
+///
+/// This function is synchronous and never calls an AI provider. It never
+/// fails the run; on any error a `tracing::warn!` is emitted and an empty
+/// `Vec` is returned.
 ///
 /// # Arguments
 ///
-/// * `ctx` - The plugin context providing the workspace root path.
-/// * `config` - The security review configuration with SAST ruleset and threshold settings.
+/// * `ctx` - The plugin context providing the workspace root and `config.sast`.
+/// * `config` - The security review configuration with SAST ruleset and
+///   threshold settings.
 ///
 /// # Returns
 ///
-/// A `Vec<ScoringSignal>` derived from SAST matches that meet the configured
-/// severity threshold. May be empty when no matching rules fire or on any error.
-async fn run_sast_prepass(
+/// The matches that meet the configured severity threshold, in engine order.
+/// May be empty when no rule fires or on any error.
+fn run_sast_prepass(
     ctx: &PluginContext,
     config: &crate::config::SecurityReviewConfig,
-) -> Vec<ScoringSignal> {
-    use crate::scanner::sast::SastEngine;
-    use crate::scanner::sast::config::SastEngineConfig;
-    use crate::scanner::sast::rule::metadata::{Confidence, Severity};
-    use crate::scanner::sast::rule::resolve::{ResolveConfig, resolve_rules};
+) -> Vec<SastMatch> {
+    run_sast_prepass_with(
+        &ctx.workspace.paths.repo_dir(),
+        ctx.config.sast.clone(),
+        config,
+    )
+}
 
+/// Core of [`run_sast_prepass`], parameterised on the scan root and engine
+/// configuration so tests can verify the engine configuration is honoured.
+///
+/// # Arguments
+///
+/// * `root` - Directory to scan.
+/// * `engine_config` - Engine configuration (normally `ctx.config.sast`).
+/// * `config` - The security review configuration.
+///
+/// # Returns
+///
+/// Matches at or above `config.sast_severity_threshold`; empty on any error.
+fn run_sast_prepass_with(
+    root: &std::path::Path,
+    engine_config: SastEngineConfig,
+    config: &crate::config::SecurityReviewConfig,
+) -> Vec<SastMatch> {
     let resolve_cfg = ResolveConfig {
         cli_rulesets: config.sast_rulesets.clone(),
         cli_ruleset_paths: vec![],
@@ -788,84 +869,60 @@ async fn run_sast_prepass(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("security-review: SAST pre-pass rule resolution failed: {e}");
-            return vec![];
+            return Vec::new();
         }
     };
 
     let rules: Vec<_> = namespaced.into_iter().map(|n| n.rule).collect();
 
-    let mut engine = match SastEngine::new(SastEngineConfig::new()) {
+    let mut engine = match SastEngine::new(engine_config) {
         Ok(e) => e,
         Err(e) => {
             tracing::warn!("security-review: SAST pre-pass engine init failed: {e}");
-            return vec![];
+            return Vec::new();
         }
     };
 
     if let Err(e) = engine.with_rules(rules) {
         tracing::warn!("security-review: SAST pre-pass with_rules failed: {e}");
-        return vec![];
+        return Vec::new();
     }
 
-    let root = ctx.workspace.paths.repo_dir();
-    let report = match engine.scan(&root) {
+    let report = match engine.scan(root) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("security-review: SAST pre-pass scan failed: {e}");
-            return vec![];
+            return Vec::new();
         }
     };
 
-    // Apply severity threshold filter.
-    let threshold = config.sast_severity_threshold.to_lowercase();
-    let threshold_level: u8 = match threshold.as_str() {
+    let threshold_level = severity_level_for_threshold(&config.sast_severity_threshold);
+    report
+        .matches
+        .into_iter()
+        .filter(|m| severity_level(&m.severity) >= threshold_level)
+        .collect()
+}
+
+/// Maps a SAST severity to its numeric level (`info=0 < warning=1 < error=2`).
+fn severity_level(severity: &Severity) -> u8 {
+    match severity {
+        Severity::Info => 0,
+        Severity::Warning => 1,
+        Severity::Error => 2,
+    }
+}
+
+/// Maps a `sast_severity_threshold` string to a numeric level.
+///
+/// Unknown strings fall back to `warning` (1), matching the validator default.
+fn severity_level_for_threshold(threshold: &str) -> u8 {
+    match threshold.to_lowercase().as_str() {
         "info" => 0,
         "warning" => 1,
         "error" => 2,
         _ => 1,
-    };
-
-    let mut signals = Vec::new();
-    for m in &report.matches {
-        let match_level: u8 = match m.severity {
-            Severity::Info => 0,
-            Severity::Warning => 1,
-            Severity::Error => 2,
-        };
-        if match_level < threshold_level {
-            continue;
-        }
-
-        // Check for critical CWE identifiers.
-        let cwe_values: &[String] = m.metadata.cwe.as_deref().unwrap_or(&[]);
-        let is_critical = cwe_values
-            .iter()
-            .any(|c| matches!(c.as_str(), "CWE-326" | "CWE-327" | "CWE-328"));
-
-        if is_critical && m.severity == Severity::Error {
-            signals.push(ScoringSignal::AbsoluteViolation {
-                reason: format!(
-                    "SAST [{rule}]: {cwes}",
-                    rule = m.rule_id,
-                    cwes = cwe_values.join(", ")
-                ),
-            });
-        } else {
-            match m.confidence {
-                Confidence::High => signals.push(ScoringSignal::Positive {
-                    label: format!("sast high-confidence: {}", m.rule_id),
-                    weight: 0.3,
-                }),
-                Confidence::Low => signals.push(ScoringSignal::Negative {
-                    label: format!("sast low-confidence: {}", m.rule_id),
-                    weight: 0.2,
-                }),
-                _ => {}
-            }
-        }
     }
-
-    signals
 }
 
 // ---------------------------------------------------------------------------
@@ -1778,30 +1835,310 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // SAST pre-pass smoke test
+    // SAST pre-pass
     // ------------------------------------------------------------------
 
-    #[tokio::test]
-    async fn test_security_review_plugin_sast_prepass_produces_signals_on_fixture_code() {
-        // This is a smoke test: confirms the pre-pass runs without panicking.
-        // The plugin is configured with sast_enabled = true so the pre-pass
-        // executes. The AI leg uses a mock provider returning empty findings.
-        // We assert only that the plugin run completes without error.
-        use tempfile::TempDir;
+    /// MD5 call matched by the builtin `rust-md5-usage` rule (WARNING, HIGH).
+    const MD5_FIXTURE: &str =
+        "pub fn digest(data: &[u8]) {\n    let h = md5::compute(data);\n    let _ = h;\n}\n";
+    /// `Des::new` matches `rust-des-cipher` (ERROR, CWE-327): an AbsoluteViolation.
+    const DES_FIXTURE: &str =
+        "pub fn cipher(key: &[u8]) {\n    let c = Des::new(key);\n    let _ = c;\n}\n";
 
-        let tmp = TempDir::new().unwrap(); // SAFETY: only fails on OS error.
-        let provider = make_tool_calling_provider(vec!["{\"findings\":[]}".to_string()]);
-        let cfg = SecurityReviewConfig {
+    /// Builds a context whose workspace repo directory contains `files`.
+    fn make_fixture_context(
+        root: &str,
+        files: &[(&str, &str)],
+        config: Config,
+        scan: ScanResult,
+        provider: Arc<dyn crate::providers::base::Provider + Send + Sync>,
+    ) -> PluginContext {
+        // SAFETY: WorkspaceManager::create only fails on I/O errors; temp dirs are writable.
+        let manager = WorkspaceManager::create(root, "test://repo", None, None, None).unwrap();
+        let repo_dir = manager.paths.repo_dir();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        for (name, body) in files {
+            std::fs::write(repo_dir.join(name), body).unwrap();
+        }
+        let state = manager.state.clone();
+        let governance_cfg = GovernanceConfig {
+            enabled: false,
+            rules_path: String::new(),
+            fail_on_violation: false,
+        };
+        // SAFETY: from_config with empty rules_path and disabled governance cannot fail.
+        let governance = GovernanceChecker::from_config(&governance_cfg).unwrap();
+        PluginContext::new(
+            Arc::new(config),
+            Arc::new(manager),
+            state,
+            scan,
+            provider,
+            ToolRegistry::new(),
+            governance,
+        )
+    }
+
+    /// A provider that fails the test if any method is called.
+    fn make_forbidden_provider() -> Arc<dyn crate::providers::base::Provider + Send + Sync> {
+        let mut mock = MockProvider::new();
+        mock.expect_metadata().never();
+        mock.expect_complete().never();
+        Arc::new(mock)
+    }
+
+    fn sast_config(mutate: impl FnOnce(&mut SecurityReviewConfig)) -> Config {
+        let mut sec = SecurityReviewConfig {
             sast_enabled: true,
             sast_rulesets: vec!["builtin:crypto".to_string()],
-            sast_severity_threshold: "warning".to_string(),
             ..SecurityReviewConfig::default()
         };
-        let ctx = make_context(tmp.path().to_str().unwrap(), Some(cfg), provider);
-        let output = SecurityReviewPlugin.run(ctx).await.unwrap();
-        assert!(
-            output.completed,
-            "plugin must complete successfully with sast_enabled=true and an empty workspace"
+        mutate(&mut sec);
+        Config {
+            security_review: sec,
+            ..Config::default()
+        }
+    }
+
+    fn report_text(output: &PluginOutput, format: &str) -> String {
+        let path = output
+            .report_paths
+            .get(format)
+            .and_then(|v| v.first())
+            .unwrap_or_else(|| panic!("{format} report path must be recorded"));
+        std::fs::read_to_string(path).expect("report file must be readable")
+    }
+
+    #[tokio::test]
+    async fn test_security_review_plugin_run_sast_only_mode_reports_sast_finding_without_provider_call()
+     {
+        let tmp = tempfile::TempDir::new().unwrap(); // SAFETY: only fails on OS error.
+        let config = sast_config(|c| c.ai_analysis_enabled = false);
+        // The forbidden provider panics on any call, including metadata().
+        let ctx = make_fixture_context(
+            tmp.path().to_str().unwrap(),
+            &[("lib.rs", MD5_FIXTURE)],
+            config,
+            empty_scan(),
+            make_forbidden_provider(),
         );
+
+        let output = SecurityReviewPlugin.run(ctx).await.unwrap();
+
+        assert!(output.completed, "summary: {}", output.summary);
+        assert_eq!(output.findings.len(), 1, "one SAST finding expected");
+        let f = &output.findings[0];
+        assert_eq!(f.kind, "rust-md5-usage");
+        assert_eq!(f.file_path.as_deref(), Some("lib.rs"));
+        assert_eq!(f.line, Some(2));
+        assert!(f.ai_score.is_none(), "SAST findings have no AI leg");
+        assert!(
+            (f.confidence - f.static_score).abs() < 1e-9,
+            "blended must equal static"
+        );
+        assert!(f.tags.iter().any(|t| t == "CWE-327"), "tags: {:?}", f.tags);
+
+        // The finding must appear in every written report.
+        assert!(report_text(&output, "markdown").contains("rust-md5-usage"));
+        assert!(report_text(&output, "json").contains("rust-md5-usage"));
+        assert!(report_text(&output, "sarif").contains("rust-md5-usage"));
+        assert!(output.scores.get("finding_count").copied() == Some(1.0));
+    }
+
+    #[tokio::test]
+    async fn test_security_review_plugin_run_sast_finding_appears_alongside_ai_finding() {
+        let tmp = tempfile::TempDir::new().unwrap(); // SAFETY: only fails on OS error.
+        let ai_json = concat!(
+            "{\"findings\":[{\"category\":\"auth\",\"severity\":\"high\",",
+            "\"evidence\":\"Missing authorization check.\",",
+            "\"exploitability\":\"Easy.\",\"impact\":\"Privilege escalation.\",",
+            "\"remediation\":\"Add a check.\",\"confidence\":0.9}]}"
+        );
+        let provider = make_tool_calling_provider(vec![ai_json.to_string()]);
+        let ctx = make_fixture_context(
+            tmp.path().to_str().unwrap(),
+            &[("lib.rs", MD5_FIXTURE)],
+            sast_config(|_| {}),
+            empty_scan(),
+            provider,
+        );
+
+        let output = SecurityReviewPlugin.run(ctx).await.unwrap();
+
+        assert!(output.completed, "summary: {}", output.summary);
+        let kinds: Vec<&str> = output.findings.iter().map(|f| f.kind.as_str()).collect();
+        assert!(kinds.contains(&"rust-md5-usage"), "kinds: {kinds:?}");
+        assert!(kinds.contains(&"auth"), "kinds: {kinds:?}");
+        let md = report_text(&output, "markdown");
+        assert!(md.contains("rust-md5-usage"));
+        assert!(md.contains("Missing authorization check"));
+        // The AI finding keeps its AI leg; the SAST finding has none.
+        let sast = output.findings.iter().find(|f| f.kind == "rust-md5-usage");
+        let ai = output.findings.iter().find(|f| f.kind == "auth");
+        assert!(sast.unwrap().ai_score.is_none());
+        assert!(ai.unwrap().ai_score.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_security_review_plugin_run_batched_session_includes_sast_finding() {
+        let tmp = tempfile::TempDir::new().unwrap(); // SAFETY: only fails on OS error.
+        let mut scan = empty_scan();
+        scan.security_relevant_files = vec!["lib.rs".to_string()];
+        scan.plugin_preselection.risky_pattern_files = vec!["lib.rs".to_string()];
+        let metrics = ScopeMetrics::from_scan_result(&scan);
+        assert!(
+            matches!(
+                decide_investigation_strategy(&metrics, 0, u64::MAX, 2),
+                InvestigationStrategy::BatchedSession(_)
+            ),
+            "fixture must force the batched strategy"
+        );
+        let config = sast_config(|c| {
+            c.investigation_threshold_files = Some(0);
+            c.investigation_threshold_bytes = Some(u64::MAX);
+            c.investigation_batch_count = Some(2);
+        });
+        let provider = make_tool_calling_provider(vec!["{\"findings\":[]}".to_string()]);
+        let ctx = make_fixture_context(
+            tmp.path().to_str().unwrap(),
+            &[("lib.rs", MD5_FIXTURE)],
+            config,
+            scan,
+            provider,
+        );
+
+        let output = SecurityReviewPlugin.run(ctx).await.unwrap();
+
+        assert!(output.completed, "summary: {}", output.summary);
+        assert!(
+            output.findings.iter().any(|f| f.kind == "rust-md5-usage"),
+            "batched path must report the SAST finding; got {:?}",
+            output.findings.iter().map(|f| &f.kind).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_security_review_plugin_run_sast_disabled_produces_no_sast_findings() {
+        let tmp = tempfile::TempDir::new().unwrap(); // SAFETY: only fails on OS error.
+        let provider = make_tool_calling_provider(vec!["{\"findings\":[]}".to_string()]);
+        let config = sast_config(|c| c.sast_enabled = false);
+        let ctx = make_fixture_context(
+            tmp.path().to_str().unwrap(),
+            &[("lib.rs", MD5_FIXTURE)],
+            config,
+            empty_scan(),
+            provider,
+        );
+
+        let output = SecurityReviewPlugin.run(ctx).await.unwrap();
+
+        assert!(output.completed);
+        assert!(output.findings.is_empty(), "no SAST findings expected");
+        assert!(!report_text(&output, "markdown").contains("rust-md5-usage"));
+    }
+
+    #[tokio::test]
+    async fn test_security_review_plugin_run_sast_absolute_violation_bypasses_confidence_threshold()
+    {
+        let tmp = tempfile::TempDir::new().unwrap(); // SAFETY: only fails on OS error.
+        let config = sast_config(|c| {
+            c.ai_analysis_enabled = false;
+            c.confidence_threshold = 1.0;
+        });
+        let ctx = make_fixture_context(
+            tmp.path().to_str().unwrap(),
+            &[("lib.rs", DES_FIXTURE)],
+            config,
+            empty_scan(),
+            make_forbidden_provider(),
+        );
+
+        let output = SecurityReviewPlugin.run(ctx).await.unwrap();
+
+        assert_eq!(output.findings.len(), 1, "summary: {}", output.summary);
+        assert_eq!(output.findings[0].kind, "rust-des-cipher");
+        assert!(
+            output.findings[0].static_score.abs() < 1e-9,
+            "AbsoluteViolation floors the static score"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_security_review_plugin_run_sast_finding_below_severity_threshold_is_dropped() {
+        // rust-md5-usage maps to Medium; a "high" severity_threshold drops it.
+        let tmp = tempfile::TempDir::new().unwrap(); // SAFETY: only fails on OS error.
+        let config = sast_config(|c| {
+            c.ai_analysis_enabled = false;
+            c.severity_threshold = "high".to_string();
+        });
+        let ctx = make_fixture_context(
+            tmp.path().to_str().unwrap(),
+            &[("lib.rs", MD5_FIXTURE)],
+            config,
+            empty_scan(),
+            make_forbidden_provider(),
+        );
+
+        let output = SecurityReviewPlugin.run(ctx).await.unwrap();
+
+        assert!(output.completed);
+        assert!(output.findings.is_empty());
+    }
+
+    #[test]
+    fn test_run_sast_prepass_uses_engine_config_from_ctx_config_sast() {
+        let two = "pub fn d(a: &[u8], b: &[u8]) {\n    let x = md5::compute(a);\n    let y = md5::compute(b);\n}\n";
+        let sec = SecurityReviewConfig {
+            sast_enabled: true,
+            sast_rulesets: vec!["builtin:crypto".to_string()],
+            ..SecurityReviewConfig::default()
+        };
+
+        let tmp_default = tempfile::TempDir::new().unwrap(); // SAFETY: only fails on OS error.
+        let ctx_default = make_fixture_context(
+            tmp_default.path().to_str().unwrap(),
+            &[("lib.rs", two)],
+            Config::default(),
+            empty_scan(),
+            make_forbidden_provider(),
+        );
+        assert_eq!(
+            run_sast_prepass(&ctx_default, &sec).len(),
+            2,
+            "default engine config reports both calls"
+        );
+
+        let tmp_capped = tempfile::TempDir::new().unwrap(); // SAFETY: only fails on OS error.
+        let mut capped = Config::default();
+        capped.sast.max_matches_per_file = 1;
+        let ctx_capped = make_fixture_context(
+            tmp_capped.path().to_str().unwrap(),
+            &[("lib.rs", two)],
+            capped,
+            empty_scan(),
+            make_forbidden_provider(),
+        );
+        assert_eq!(
+            run_sast_prepass(&ctx_capped, &sec).len(),
+            1,
+            "ctx.config.sast.max_matches_per_file must cap matches"
+        );
+    }
+
+    #[test]
+    fn test_run_sast_prepass_with_error_threshold_filters_warning_matches() {
+        let tmp = tempfile::TempDir::new().unwrap(); // SAFETY: only fails on OS error.
+        std::fs::write(tmp.path().join("lib.rs"), MD5_FIXTURE).unwrap();
+        let mut sec = SecurityReviewConfig {
+            sast_enabled: true,
+            sast_rulesets: vec!["builtin:crypto".to_string()],
+            ..SecurityReviewConfig::default()
+        };
+        sec.sast_severity_threshold = "warning".to_string();
+        let warn = run_sast_prepass_with(tmp.path(), SastEngineConfig::new(), &sec);
+        assert_eq!(warn.len(), 1);
+        sec.sast_severity_threshold = "error".to_string();
+        let err = run_sast_prepass_with(tmp.path(), SastEngineConfig::new(), &sec);
+        assert!(err.is_empty());
     }
 }

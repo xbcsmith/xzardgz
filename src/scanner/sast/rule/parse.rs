@@ -2,24 +2,52 @@
 //!
 //! Enforces structural invariants on the rule before compiling to IR:
 //! 1. Rule id matches `^[a-zA-Z0-9._-]+$`
-//! 2. Exactly one formula root: `pattern`, `patterns`, `pattern-either`, or `pattern-regex`
-//! 3. `pattern-not*` only inside `patterns:` or `pattern-either:` (enforced by structure)
-//! 4. `patterns:` must have at least one positive term
-//! 5. `metavariable-*` and `focus-metavariable` only under `patterns:` or `pattern-either:`
+//! 2. At most one formula root: `pattern`, `patterns`, `pattern-either`, or
+//!    `pattern-regex` (exactly one for rules that pass the compatibility gate)
+//! 3. `pattern-not*`, `pattern-inside`, `metavariable-*`, and
+//!    `focus-metavariable` are only legal as terms of a `patterns:` list. They
+//!    are rejected with [`RuleParseError::MisplacedConstruct`] at the rule root
+//!    and as items of any `pattern-either:` list, never silently dropped
+//! 4. A single pattern term carries at most one positive construct
+//!    (`pattern`, `pattern-inside`, `pattern-regex`, `pattern-either`)
+//! 5. `patterns:` must have at least one positive term; `pattern-either:` must
+//!    be non-empty and each item must have exactly one positive construct
+//! 6. `mode`, when present, is one of `search`, `taint`, `join`, `extract`,
+//!    `step`
 //!
-//! Also calls the compatibility gate first; returns `Skipped` if any reasons are found.
+//! Order of operations in [`compile_rule`]: id validation, root-level
+//! structure and formula-tree invariants (all return `Err`, even for rules
+//! that would later be gated), then the compatibility gate (returns
+//! `Skipped`), then the check that a formula root exists (deferred until after
+//! the gate because `mode: taint`, `join`, and `extract` rules legitimately have
+//! no `pattern`/`patterns` root), then IR assembly.
 
 use crate::scanner::sast::error::RuleParseError;
 use crate::scanner::sast::rule::compat;
 use crate::scanner::sast::rule::ir::{CompileOutcome, Condition, Formula, Leaf, RuleIr};
 use crate::scanner::sast::rule::schema::{PatternTerm, RuleFile, RuleSchema};
 
+/// Root-level keys that are only legal inside a `patterns:` list.
+const ROOT_ILLEGAL_KEYS: &[&str] = &[
+    "pattern-not",
+    "pattern-not-inside",
+    "pattern-inside",
+    "metavariable-regex",
+    "metavariable-pattern",
+    "metavariable-comparison",
+    "metavariable-analysis",
+    "focus-metavariable",
+];
+
+/// Accepted values for the `mode` key.
+const KNOWN_MODES: &[&str] = &["search", "taint", "join", "extract", "step"];
+
 /// Return `true` if `id` is a valid rule identifier.
 ///
 /// A valid identifier is non-empty and contains only ASCII alphanumeric
 /// characters, dots (`.`), underscores (`_`), or hyphens (`-`). This is
 /// equivalent to matching `^[a-zA-Z0-9._-]+$` without requiring the `regex`
-/// crate.
+/// crate. Path separators such as `/` are rejected.
 ///
 /// # Arguments
 ///
@@ -31,23 +59,79 @@ use crate::scanner::sast::rule::schema::{PatternTerm, RuleFile, RuleSchema};
 ///
 /// # Examples
 ///
-/// ```ignore
+/// ```
+/// use xzardgz::scanner::sast::rule::parse::is_valid_rule_id;
+///
 /// assert!(is_valid_rule_id("my-rule.v2_alpha"));
 /// assert!(!is_valid_rule_id("invalid rule"));
+/// assert!(!is_valid_rule_id("a/b"));
 /// assert!(!is_valid_rule_id(""));
 /// ```
-fn is_valid_rule_id(id: &str) -> bool {
+pub fn is_valid_rule_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == '/')
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
-/// Compile a single `PatternTerm` to a `Formula`.
+/// Count the positive constructs (`pattern`, `pattern-inside`,
+/// `pattern-regex`, `pattern-either`) present on a term.
+fn positive_count(term: &PatternTerm) -> usize {
+    [
+        term.pattern.is_some(),
+        term.pattern_inside.is_some(),
+        term.pattern_regex.is_some(),
+        term.pattern_either.is_some(),
+    ]
+    .iter()
+    .filter(|&&b| b)
+    .count()
+}
+
+/// Return the name of the first construct on `term` that is only legal as a
+/// direct term of a `patterns:` list, if any.
+fn patterns_only_construct(term: &PatternTerm) -> Option<&'static str> {
+    if term.pattern_not.is_some() {
+        Some("pattern-not")
+    } else if term.pattern_not_inside.is_some() {
+        Some("pattern-not-inside")
+    } else if term.pattern_inside.is_some() {
+        Some("pattern-inside")
+    } else if term.metavariable_regex.is_some() {
+        Some("metavariable-regex")
+    } else if term.metavariable_pattern.is_some() {
+        Some("metavariable-pattern")
+    } else if term.metavariable_comparison.is_some() {
+        Some("metavariable-comparison")
+    } else if term.metavariable_analysis.is_some() {
+        Some("metavariable-analysis")
+    } else if term.focus_metavariable.is_some() {
+        Some("focus-metavariable")
+    } else {
+        None
+    }
+}
+
+/// Reject a term that carries more than one positive construct.
+fn check_single_positive(rule_id: &str, term: &PatternTerm) -> Result<(), RuleParseError> {
+    let n = positive_count(term);
+    if n > 1 {
+        return Err(RuleParseError::Invariant {
+            rule_id: rule_id.to_string(),
+            reason: format!(
+                "a pattern term must have exactly one positive construct (pattern, \
+                 pattern-inside, pattern-regex, or pattern-either); found {n}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Compile a single `PatternTerm` that is an item of a `pattern-either` list.
 ///
-/// Used for items inside `pattern-either` lists and for nested `pattern-either`
-/// sub-terms. Only positive constructs are handled here; negation and conditions
-/// belong in `compile_patterns`.
+/// Only positive constructs are legal here: `pattern`, `pattern-regex`, or a
+/// nested `pattern-either`. Negations, `pattern-inside`, metavariable
+/// conditions, and focus directives belong in `patterns:` and are rejected.
 ///
 /// # Arguments
 ///
@@ -56,51 +140,66 @@ fn is_valid_rule_id(id: &str) -> bool {
 ///
 /// # Returns
 ///
-/// `Ok(Formula)` when the term contains a recognised positive construct.
+/// `Ok(Formula)` when the term contains exactly one recognised positive
+/// construct.
 ///
 /// # Errors
 ///
-/// Returns `RuleParseError::Invariant` when the term has no positive construct.
-///
-/// # Examples
-///
-/// ```no_run
-/// # use xzardgz::scanner::sast::rule::parse::compile_rule;
-/// # use xzardgz::scanner::sast::rule::schema::PatternTerm;
-/// // compile_term is private; exercise it through compile_rule.
-/// ```
+/// Returns `RuleParseError::MisplacedConstruct` when the term carries a
+/// `patterns:`-only construct, and `RuleParseError::Invariant` when it has no
+/// positive construct or more than one.
 fn compile_term(rule_id: &str, term: &PatternTerm) -> Result<Formula, RuleParseError> {
+    if let Some(construct) = patterns_only_construct(term) {
+        return Err(RuleParseError::MisplacedConstruct {
+            construct: construct.to_string(),
+            rule_id: rule_id.to_string(),
+            context: "as an item of pattern-either".to_string(),
+        });
+    }
+    check_single_positive(rule_id, term)?;
     if let Some(s) = &term.pattern {
         return Ok(Formula::Leaf(Leaf::Pattern(s.clone())));
-    }
-    if let Some(s) = &term.pattern_inside {
-        return Ok(Formula::Inside(Box::new(Formula::Leaf(Leaf::Pattern(
-            s.clone(),
-        )))));
     }
     if let Some(s) = &term.pattern_regex {
         return Ok(Formula::Leaf(Leaf::Regex(s.clone())));
     }
     if let Some(inner_terms) = &term.pattern_either {
-        let branches = inner_terms
-            .iter()
-            .map(|t| compile_term(rule_id, t))
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok(Formula::Or(branches));
+        return compile_either(rule_id, inner_terms);
     }
     Err(RuleParseError::Invariant {
         rule_id: rule_id.to_string(),
-        reason: "pattern term has no positive construct (pattern, pattern-inside, \
-             pattern-regex, or pattern-either)"
+        reason: "pattern-either item has no positive construct (pattern, pattern-regex, \
+             or pattern-either)"
             .to_string(),
     })
+}
+
+/// Compile the items of a `pattern-either` list into a `Formula::Or`.
+///
+/// # Errors
+///
+/// Returns `RuleParseError::Invariant` when the list is empty, and propagates
+/// any error from [`compile_term`].
+fn compile_either(rule_id: &str, items: &[PatternTerm]) -> Result<Formula, RuleParseError> {
+    if items.is_empty() {
+        return Err(RuleParseError::Invariant {
+            rule_id: rule_id.to_string(),
+            reason: "pattern-either list must not be empty".to_string(),
+        });
+    }
+    let branches = items
+        .iter()
+        .map(|t| compile_term(rule_id, t))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Formula::Or(branches))
 }
 
 /// Compile a `patterns` list into a `Formula::And`.
 ///
 /// Distributes each `PatternTerm` into the appropriate bucket. A single term
 /// may contribute to multiple buckets simultaneously (for example, a term can
-/// have a positive `pattern` field and a `metavariable-regex` condition):
+/// have a positive `pattern` field and a `metavariable-regex` condition), but
+/// it may carry at most one positive construct:
 ///
 /// - **conjuncts**: terms with `pattern`, `pattern-inside`, `pattern-regex`,
 ///   or `pattern-either`
@@ -120,8 +219,9 @@ fn compile_term(rule_id: &str, term: &PatternTerm) -> Result<Formula, RuleParseE
 ///
 /// # Errors
 ///
-/// Returns `RuleParseError::Invariant` when the list is empty or contains no
-/// positive term.
+/// Returns `RuleParseError::Invariant` when the list is empty, contains no
+/// positive term, or a term has more than one positive construct. Propagates
+/// errors from nested `pattern-either` items.
 fn compile_patterns(rule_id: &str, terms: &[PatternTerm]) -> Result<Formula, RuleParseError> {
     if terms.is_empty() {
         return Err(RuleParseError::Invariant {
@@ -136,7 +236,10 @@ fn compile_patterns(rule_id: &str, terms: &[PatternTerm]) -> Result<Formula, Rul
     let mut focus: Vec<String> = Vec::new();
 
     for term in terms {
-        // Positive conjunct: at most one positive construct per term
+        // At most one positive construct per term; extras are an error, not
+        // silently dropped.
+        check_single_positive(rule_id, term)?;
+
         if let Some(s) = &term.pattern {
             conjuncts.push(Formula::Leaf(Leaf::Pattern(s.clone())));
         } else if let Some(s) = &term.pattern_inside {
@@ -146,11 +249,7 @@ fn compile_patterns(rule_id: &str, terms: &[PatternTerm]) -> Result<Formula, Rul
         } else if let Some(s) = &term.pattern_regex {
             conjuncts.push(Formula::Leaf(Leaf::Regex(s.clone())));
         } else if let Some(inner_terms) = &term.pattern_either {
-            let branches = inner_terms
-                .iter()
-                .map(|t| compile_term(rule_id, t))
-                .collect::<Result<Vec<_>, _>>()?;
-            conjuncts.push(Formula::Or(branches));
+            conjuncts.push(compile_either(rule_id, inner_terms)?);
         }
 
         // Negations (do not conflict with positive constructs above)
@@ -216,18 +315,45 @@ fn compile_patterns(rule_id: &str, terms: &[PatternTerm]) -> Result<Formula, Rul
     })
 }
 
+/// Compile the single formula root of `schema` into a [`Formula`].
+///
+/// Returns `Ok(None)` when no formula root is present. The caller is
+/// responsible for ensuring at most one root is set.
+fn compile_formula(schema: &RuleSchema) -> Result<Option<Formula>, RuleParseError> {
+    if let Some(s) = &schema.pattern {
+        Ok(Some(Formula::Leaf(Leaf::Pattern(s.clone()))))
+    } else if let Some(s) = &schema.pattern_regex {
+        Ok(Some(Formula::Leaf(Leaf::Regex(s.clone()))))
+    } else if let Some(terms) = &schema.patterns {
+        compile_patterns(&schema.id, terms).map(Some)
+    } else if let Some(terms) = &schema.pattern_either {
+        compile_either(&schema.id, terms).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 /// Compile a parsed `RuleSchema` into a `CompileOutcome`.
 ///
-/// Checks the compatibility gate first; if the rule is unsupported, returns
-/// `Ok(CompileOutcome::Skipped)`. If the rule has structural errors, returns
-/// `Err(RuleParseError)`. If the rule is fully valid and supported, returns
+/// Structural validation runs first: a bad id, a misplaced construct, an
+/// ambiguous formula root, or a malformed pattern tree is an `Err` even when
+/// the rule would also be gated. Rules that are structurally valid are then
+/// passed through the compatibility gate; if the rule is unsupported this
+/// returns `Ok(CompileOutcome::Skipped)`. A rule that passes the gate and has
+/// no formula root is a schema error. Otherwise returns
 /// `Ok(CompileOutcome::Compiled(RuleIr))`.
 ///
 /// Invariants enforced (in order):
-/// 1. Compatibility gate passes (no unsupported constructs)
-/// 2. Rule id matches `^[a-zA-Z0-9._-]+$`
-/// 3. Exactly one formula root is present
-/// 4. `patterns` list (when used) has at least one positive term
+/// 1. Rule id matches `^[a-zA-Z0-9._-]+$`
+/// 2. No `patterns:`-only construct (`pattern-not*`, `pattern-inside`,
+///    `metavariable-*`, `focus-metavariable`) at the rule root
+/// 3. `mode`, if present, is a known value
+/// 4. At most one formula root is present
+/// 5. The formula tree is valid: one positive construct per term, no
+///    `patterns:`-only constructs inside `pattern-either`, `patterns` has a
+///    positive term
+/// 6. Compatibility gate passes (otherwise `Skipped`)
+/// 7. Exactly one formula root is present
 ///
 /// # Arguments
 ///
@@ -244,35 +370,59 @@ fn compile_patterns(rule_id: &str, terms: &[PatternTerm]) -> Result<Formula, Rul
 ///
 /// # Examples
 ///
-/// ```no_run
-/// # use xzardgz::scanner::sast::rule::parse::compile_rule;
-/// # use xzardgz::scanner::sast::rule::ir::CompileOutcome;
-/// # use xzardgz::scanner::sast::rule::schema::RuleSchema;
-/// # let schema: RuleSchema = unimplemented!();
-/// let outcome = compile_rule(&schema).expect("compile must succeed");
+/// ```
+/// use xzardgz::scanner::sast::rule::ir::CompileOutcome;
+/// use xzardgz::scanner::sast::rule::parse::compile_rule;
+/// use xzardgz::scanner::sast::rule::schema::RuleFile;
+///
+/// let yaml = r#"
+/// rules:
+///   - id: my-rule
+///     message: m
+///     languages: [rust]
+///     severity: WARNING
+///     pattern: "foo($X)"
+/// "#;
+/// let file: RuleFile = serde_yaml::from_str(yaml).unwrap();
+/// let outcome = compile_rule(&file.rules[0]).unwrap();
 /// assert!(matches!(outcome, CompileOutcome::Compiled(_)));
 /// ```
 pub fn compile_rule(schema: &RuleSchema) -> Result<CompileOutcome, RuleParseError> {
-    // Step 1: compatibility gate
-    let skip_reasons = compat::check_compat(schema);
-    if !skip_reasons.is_empty() {
-        return Ok(CompileOutcome::Skipped {
-            rule_id: schema.id.clone(),
-            reasons: skip_reasons,
-        });
-    }
-
-    // Step 2: validate rule id
+    // Step 1: validate rule id (an error even for rules that would be gated)
     if !is_valid_rule_id(&schema.id) {
         return Err(RuleParseError::InvalidId {
             id: schema.id.clone(),
-            reason: "rule id must contain only ASCII alphanumeric characters, \
-                     dots, underscores, or hyphens"
+            reason: "rule id must match ^[a-zA-Z0-9._-]+$ (ASCII alphanumeric characters, \
+                     dots, underscores, or hyphens only)"
                 .to_string(),
         });
     }
 
-    // Step 3: exactly one formula root
+    // Step 2: patterns-only constructs must not appear at the rule root
+    for key in ROOT_ILLEGAL_KEYS {
+        if schema.extra.contains_key(*key) {
+            return Err(RuleParseError::MisplacedConstruct {
+                construct: (*key).to_string(),
+                rule_id: schema.id.clone(),
+                context: "at the rule root (only legal inside patterns:)".to_string(),
+            });
+        }
+    }
+
+    // Step 3: mode must be a known value
+    if let Some(mode) = &schema.mode
+        && !KNOWN_MODES.contains(&mode.trim().to_ascii_lowercase().as_str())
+    {
+        return Err(RuleParseError::InvalidValue {
+            message: format!(
+                "rule '{}': unknown mode '{mode}' (expected one of search, taint, join, \
+                 extract, step)",
+                schema.id
+            ),
+        });
+    }
+
+    // Step 4: at most one formula root
     let root_count = [
         schema.pattern.is_some(),
         schema.patterns.is_some(),
@@ -283,7 +433,7 @@ pub fn compile_rule(schema: &RuleSchema) -> Result<CompileOutcome, RuleParseErro
     .filter(|&&b| b)
     .count();
 
-    if root_count != 1 {
+    if root_count > 1 {
         return Err(RuleParseError::Schema {
             rule_id: schema.id.clone(),
             reason: format!(
@@ -293,28 +443,30 @@ pub fn compile_rule(schema: &RuleSchema) -> Result<CompileOutcome, RuleParseErro
         });
     }
 
-    // Step 4: compile formula
-    let formula = if let Some(s) = &schema.pattern {
-        Formula::Leaf(Leaf::Pattern(s.clone()))
-    } else if let Some(s) = &schema.pattern_regex {
-        Formula::Leaf(Leaf::Regex(s.clone()))
-    } else if let Some(terms) = &schema.patterns {
-        compile_patterns(&schema.id, terms)?
-    } else if let Some(terms) = &schema.pattern_either {
-        let branches = terms
-            .iter()
-            .map(|t| compile_term(&schema.id, t))
-            .collect::<Result<Vec<_>, _>>()?;
-        Formula::Or(branches)
-    } else {
-        // Unreachable: root_count == 1 guarantees one arm is taken above.
+    // Step 5: validate and compile the formula tree (before the gate so that
+    // structural errors are never masked by a skip)
+    let formula = compile_formula(schema)?;
+
+    // Step 6: compatibility gate
+    let skip_reasons = compat::check_compat(schema);
+    if !skip_reasons.is_empty() {
+        return Ok(CompileOutcome::Skipped {
+            rule_id: schema.id.clone(),
+            reasons: skip_reasons,
+        });
+    }
+
+    // Step 7: a supported rule must have a formula root
+    let Some(formula) = formula else {
         return Err(RuleParseError::Schema {
             rule_id: schema.id.clone(),
-            reason: "internal: formula root count mismatch".to_string(),
+            reason: "exactly one formula root required (pattern, patterns, pattern-either, \
+                     or pattern-regex); found 0"
+                .to_string(),
         });
     };
 
-    // Step 5: assemble and return the IR node
+    // Step 8: assemble and return the IR node
     Ok(CompileOutcome::Compiled(RuleIr {
         id: schema.id.clone(),
         message: schema.message.clone(),
@@ -342,17 +494,27 @@ pub fn compile_rule(schema: &RuleSchema) -> Result<CompileOutcome, RuleParseErro
 ///
 /// # Examples
 ///
-/// ```no_run
-/// # use xzardgz::scanner::sast::rule::parse::compile_rule_file;
-/// # use xzardgz::scanner::sast::rule::schema::RuleFile;
-/// # let rule_file: RuleFile = unimplemented!();
-/// let outcomes = compile_rule_file(&rule_file);
-/// for result in &outcomes {
-///     match result {
-///         Ok(outcome) => { /* handle outcome */ }
-///         Err(e) => { /* handle parse error */ }
-///     }
-/// }
+/// ```
+/// use xzardgz::scanner::sast::rule::parse::compile_rule_file;
+/// use xzardgz::scanner::sast::rule::schema::RuleFile;
+///
+/// let yaml = r#"
+/// rules:
+///   - id: good
+///     message: m
+///     languages: [rust]
+///     severity: INFO
+///     pattern: "foo()"
+///   - id: "bad id"
+///     message: m
+///     languages: [rust]
+///     severity: INFO
+///     pattern: "foo()"
+/// "#;
+/// let file: RuleFile = serde_yaml::from_str(yaml).unwrap();
+/// let outcomes = compile_rule_file(&file);
+/// assert!(outcomes[0].is_ok());
+/// assert!(outcomes[1].is_err());
 /// ```
 pub fn compile_rule_file(file: &RuleFile) -> Vec<Result<CompileOutcome, RuleParseError>> {
     file.rules.iter().map(compile_rule).collect()
@@ -380,10 +542,20 @@ pub fn compile_rule_file(file: &RuleFile) -> Vec<Result<CompileOutcome, RulePars
 ///
 /// # Examples
 ///
-/// ```no_run
-/// # use xzardgz::scanner::sast::rule::parse::parse_and_compile;
-/// let yaml = "rules:\n  - id: my-rule\n  ...";
-/// let results = parse_and_compile(yaml).expect("yaml must be valid");
+/// ```
+/// use xzardgz::scanner::sast::rule::parse::parse_and_compile;
+///
+/// let yaml = r#"
+/// rules:
+///   - id: my-rule
+///     message: m
+///     languages: [rust]
+///     severity: INFO
+///     pattern: "foo()"
+/// "#;
+/// let results = parse_and_compile(yaml).unwrap();
+/// assert_eq!(results.len(), 1);
+/// assert!(results[0].is_ok());
 /// ```
 pub fn parse_and_compile(
     yaml: &str,
@@ -420,6 +592,7 @@ mod tests {
             fix_regex: None,
             pattern_propagators: None,
             options: None,
+            extra: Default::default(),
         }
     }
 
@@ -735,5 +908,324 @@ rules:
             matches!(result, Err(RuleParseError::Yaml(_))),
             "malformed YAML must return RuleParseError::Yaml"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers for invariant tests
+    // ------------------------------------------------------------------
+
+    /// Compile a single rule given the YAML lines that follow the common header.
+    fn compile_body(body: &str) -> Result<CompileOutcome, RuleParseError> {
+        let yaml = format!(
+            "rules:\n  - id: inv-rule\n    message: m\n    languages: [rust]\n    severity: INFO\n{body}"
+        );
+        let file: RuleFile = serde_yaml::from_str(&yaml).expect("test YAML must be valid");
+        compile_rule(&file.rules[0])
+    }
+
+    fn is_compiled(r: &Result<CompileOutcome, RuleParseError>) -> bool {
+        matches!(r, Ok(CompileOutcome::Compiled(_)))
+    }
+
+    fn is_misplaced(r: &Result<CompileOutcome, RuleParseError>, name: &str) -> bool {
+        matches!(r, Err(RuleParseError::MisplacedConstruct { construct, .. }) if construct == name)
+    }
+
+    // ------------------------------------------------------------------
+    // Invariant: rule id regex
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_is_valid_rule_id_accepts_documented_charset() {
+        assert!(is_valid_rule_id("rust.lang.security-md5_usage.v2"));
+        assert!(is_valid_rule_id("A-z_0.9"));
+    }
+
+    #[test]
+    fn test_is_valid_rule_id_rejects_slash_space_and_empty() {
+        assert!(!is_valid_rule_id("a/b"));
+        assert!(!is_valid_rule_id("a b"));
+        assert!(!is_valid_rule_id(""));
+        assert!(!is_valid_rule_id("a$b"));
+    }
+
+    #[test]
+    fn test_compile_rule_slash_in_id_returns_invalid_id() {
+        let schema = RuleSchema {
+            pattern: Some("$X".to_string()),
+            ..make_rule_schema("ns/rule", vec!["rust"])
+        };
+        assert!(matches!(
+            compile_rule(&schema),
+            Err(RuleParseError::InvalidId { .. })
+        ));
+    }
+
+    #[test]
+    fn test_compile_rule_invalid_id_is_error_even_for_gated_rule() {
+        let schema = RuleSchema {
+            mode: Some("taint".to_string()),
+            pattern: Some("$X".to_string()),
+            ..make_rule_schema("bad id", vec!["rust"])
+        };
+        assert!(matches!(
+            compile_rule(&schema),
+            Err(RuleParseError::InvalidId { .. })
+        ));
+    }
+
+    #[test]
+    fn test_compile_rule_valid_dotted_id_compiles() {
+        let schema = RuleSchema {
+            pattern: Some("$X".to_string()),
+            ..make_rule_schema("rust.lang.my-rule_1", vec!["rust"])
+        };
+        assert!(matches!(
+            compile_rule(&schema),
+            Ok(CompileOutcome::Compiled(_))
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Invariant: patterns-only constructs not at the rule root
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_compile_rule_root_pattern_not_returns_misplaced_construct() {
+        let r = compile_body("    pattern: foo()\n    pattern-not: bar()\n");
+        assert!(is_misplaced(&r, "pattern-not"));
+    }
+
+    #[test]
+    fn test_compile_rule_root_pattern_inside_returns_misplaced_construct() {
+        let r = compile_body("    pattern: foo()\n    pattern-inside: fn $F() {}\n");
+        assert!(is_misplaced(&r, "pattern-inside"));
+    }
+
+    #[test]
+    fn test_compile_rule_root_pattern_not_inside_returns_misplaced_construct() {
+        let r = compile_body("    pattern: foo()\n    pattern-not-inside: fn $F() {}\n");
+        assert!(is_misplaced(&r, "pattern-not-inside"));
+    }
+
+    #[test]
+    fn test_compile_rule_root_metavariable_regex_returns_misplaced_construct() {
+        let r = compile_body(
+            "    pattern: foo($X)\n    metavariable-regex:\n      metavariable: $X\n      regex: a\n",
+        );
+        assert!(is_misplaced(&r, "metavariable-regex"));
+    }
+
+    #[test]
+    fn test_compile_rule_root_focus_metavariable_returns_misplaced_construct() {
+        let r = compile_body("    pattern: foo($X)\n    focus-metavariable: $X\n");
+        assert!(is_misplaced(&r, "focus-metavariable"));
+    }
+
+    #[test]
+    fn test_compile_rule_same_constructs_inside_patterns_are_valid() {
+        let r = compile_body(
+            "    patterns:\n      - pattern: foo($X)\n      - pattern-not: foo(0)\n      - pattern-not-inside: fn t() {}\n      - metavariable-regex:\n          metavariable: $X\n          regex: a\n      - focus-metavariable: $X\n",
+        );
+        assert!(is_compiled(&r), "got {r:?}");
+    }
+
+    #[test]
+    fn test_compile_rule_misplaced_root_construct_is_error_even_for_gated_rule() {
+        let r = compile_body("    mode: taint\n    pattern: foo()\n    pattern-not: bar()\n");
+        assert!(is_misplaced(&r, "pattern-not"));
+    }
+
+    // ------------------------------------------------------------------
+    // Invariant: patterns-only constructs not inside pattern-either
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_compile_rule_pattern_either_item_with_pattern_not_returns_misplaced() {
+        let r =
+            compile_body("    pattern-either:\n      - pattern: a()\n      - pattern-not: b()\n");
+        assert!(is_misplaced(&r, "pattern-not"));
+    }
+
+    #[test]
+    fn test_compile_rule_pattern_either_item_with_pattern_inside_returns_misplaced() {
+        let r = compile_body(
+            "    pattern-either:\n      - pattern: a()\n      - pattern-inside: fn $F() {}\n",
+        );
+        assert!(is_misplaced(&r, "pattern-inside"));
+    }
+
+    #[test]
+    fn test_compile_rule_pattern_either_item_with_metavariable_condition_returns_misplaced() {
+        let r = compile_body(
+            "    pattern-either:\n      - pattern: a($X)\n        metavariable-regex:\n          metavariable: $X\n          regex: a\n",
+        );
+        assert!(is_misplaced(&r, "metavariable-regex"));
+    }
+
+    #[test]
+    fn test_compile_rule_pattern_either_item_with_focus_returns_misplaced() {
+        let r = compile_body(
+            "    pattern-either:\n      - pattern: a($X)\n        focus-metavariable: $X\n",
+        );
+        assert!(is_misplaced(&r, "focus-metavariable"));
+    }
+
+    #[test]
+    fn test_compile_rule_nested_pattern_either_in_patterns_rejects_misplaced_items() {
+        let r = compile_body(
+            "    patterns:\n      - pattern: a()\n      - pattern-either:\n          - pattern: b()\n          - pattern-not: c()\n",
+        );
+        assert!(is_misplaced(&r, "pattern-not"));
+    }
+
+    #[test]
+    fn test_compile_rule_valid_pattern_either_compiles_to_or() {
+        let r = compile_body(
+            "    pattern-either:\n      - pattern: a()\n      - pattern-regex: 'b\\(\\)'\n      - pattern-either:\n          - pattern: c()\n",
+        );
+        match r {
+            Ok(CompileOutcome::Compiled(ir)) => assert!(matches!(ir.formula, Formula::Or(_))),
+            other => panic!("expected Compiled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_compile_rule_empty_pattern_either_returns_invariant() {
+        let r = compile_body("    pattern-either: []\n");
+        assert!(matches!(r, Err(RuleParseError::Invariant { .. })));
+    }
+
+    // ------------------------------------------------------------------
+    // Invariant: one positive construct per term
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_compile_rule_patterns_term_with_pattern_and_regex_returns_invariant() {
+        let term = PatternTerm {
+            pattern: Some("foo()".to_string()),
+            pattern_regex: Some("foo".to_string()),
+            ..empty_term()
+        };
+        let schema = RuleSchema {
+            patterns: Some(vec![term]),
+            ..make_rule_schema("two-positive", vec!["rust"])
+        };
+        assert!(matches!(
+            compile_rule(&schema),
+            Err(RuleParseError::Invariant { .. })
+        ));
+    }
+
+    #[test]
+    fn test_compile_rule_patterns_term_with_pattern_and_pattern_inside_returns_invariant() {
+        let term = PatternTerm {
+            pattern: Some("foo()".to_string()),
+            pattern_inside: Some("fn $F() {}".to_string()),
+            ..empty_term()
+        };
+        let schema = RuleSchema {
+            patterns: Some(vec![term]),
+            ..make_rule_schema("two-positive-inside", vec!["rust"])
+        };
+        assert!(matches!(
+            compile_rule(&schema),
+            Err(RuleParseError::Invariant { .. })
+        ));
+    }
+
+    #[test]
+    fn test_compile_rule_patterns_term_with_single_positive_and_condition_is_valid() {
+        let term = PatternTerm {
+            pattern: Some("foo($X)".to_string()),
+            metavariable_regex: Some(MetavarRegexCondition {
+                metavariable: "$X".to_string(),
+                regex: "a".to_string(),
+                not: false,
+            }),
+            ..empty_term()
+        };
+        let schema = RuleSchema {
+            patterns: Some(vec![term]),
+            ..make_rule_schema("one-positive", vec!["rust"])
+        };
+        assert!(matches!(
+            compile_rule(&schema),
+            Ok(CompileOutcome::Compiled(_))
+        ));
+    }
+
+    #[test]
+    fn test_compile_rule_pattern_either_item_with_two_positives_returns_invariant() {
+        let item = PatternTerm {
+            pattern: Some("a()".to_string()),
+            pattern_regex: Some("a".to_string()),
+            ..empty_term()
+        };
+        let schema = RuleSchema {
+            pattern_either: Some(vec![item]),
+            ..make_rule_schema("either-two-positive", vec!["rust"])
+        };
+        assert!(matches!(
+            compile_rule(&schema),
+            Err(RuleParseError::Invariant { .. })
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Invariant: gate ordering and mode
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_compile_rule_taint_without_formula_root_is_skipped_not_error() {
+        let schema = RuleSchema {
+            mode: Some("taint".to_string()),
+            ..make_rule_schema("taint-no-root", vec!["rust"])
+        };
+        assert!(matches!(
+            compile_rule(&schema),
+            Ok(CompileOutcome::Skipped { .. })
+        ));
+    }
+
+    #[test]
+    fn test_compile_rule_join_mode_skipped_with_join_reason() {
+        let schema = RuleSchema {
+            mode: Some("join".to_string()),
+            pattern: Some("$X".to_string()),
+            ..make_rule_schema("join-rule", vec!["rust"])
+        };
+        match compile_rule(&schema) {
+            Ok(CompileOutcome::Skipped { reasons, .. }) => {
+                assert_eq!(reasons, vec![SkipReason::JoinMode])
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_compile_rule_unknown_mode_returns_invalid_value() {
+        let schema = RuleSchema {
+            mode: Some("frobnicate".to_string()),
+            pattern: Some("$X".to_string()),
+            ..make_rule_schema("odd-mode", vec!["rust"])
+        };
+        assert!(matches!(
+            compile_rule(&schema),
+            Err(RuleParseError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn test_compile_rule_search_mode_compiles() {
+        let schema = RuleSchema {
+            mode: Some("search".to_string()),
+            pattern: Some("$X".to_string()),
+            ..make_rule_schema("search-mode", vec!["rust"])
+        };
+        assert!(matches!(
+            compile_rule(&schema),
+            Ok(CompileOutcome::Compiled(_))
+        ));
     }
 }

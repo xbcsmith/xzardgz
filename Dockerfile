@@ -3,7 +3,7 @@
 # Compiles xzardgz in release mode against glibc with rdkafka, OpenSSL, and
 # SASL support. The dependency layer is cached separately so that source
 # changes do not trigger a full dependency rebuild.
-FROM rust:1.87-slim AS builder
+FROM rust:1.88-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \

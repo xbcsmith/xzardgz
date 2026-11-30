@@ -73,6 +73,147 @@ pub enum AcquisitionError {
         /// The actual hex-encoded SHA-256 digest computed from the fetched content.
         actual: String,
     },
+
+    /// A source ID in the sources manifest is not a string scalar.
+    ///
+    /// serde_yaml resolves an unquoted `0xdea` to the integer 3562; such keys
+    /// are rejected so that they cannot silently change identity.
+    #[error("source id '{key}' is not a string; quote it in the manifest (for example \"{key}\")")]
+    NonStringKey {
+        /// Textual rendering of the offending key.
+        key: String,
+    },
+
+    /// A source entry is structurally valid YAML but semantically unusable.
+    #[error("invalid configuration for '{source_id}': {reason}")]
+    InvalidConfig {
+        /// The source identifier with the bad configuration.
+        source_id: String,
+        /// Why the configuration is rejected.
+        reason: String,
+    },
+
+    /// A `subdir` value escapes, or cannot be resolved inside, the bundle.
+    #[error("subdir '{subdir}' rejected for '{source_id}': {reason}")]
+    SubdirRejected {
+        /// The source identifier whose `subdir` was rejected.
+        source_id: String,
+        /// The offending `subdir` value.
+        subdir: String,
+        /// Why it was rejected.
+        reason: String,
+    },
+
+    /// A symlink in the fetched content points outside the bundle directory.
+    #[error("symlink escape in '{source_id}': '{path}' points to '{target}'")]
+    SymlinkEscape {
+        /// The source identifier whose content contains the symlink.
+        source_id: String,
+        /// Bundle-relative path of the symlink.
+        path: String,
+        /// The symlink target as stored.
+        target: String,
+    },
+
+    /// A pinned commit could not be reached from the pinned branch.
+    #[error("commit '{commit}' is not reachable from the pinned branch for '{source_id}'")]
+    CommitUnreachable {
+        /// The source identifier with the unreachable pin.
+        source_id: String,
+        /// The pinned commit SHA.
+        commit: String,
+    },
+
+    /// The remote repository does not have the requested branch.
+    #[error("branch '{branch}' not found at '{url}' for '{source_id}'")]
+    BranchNotFound {
+        /// The source identifier.
+        source_id: String,
+        /// The repository URL.
+        url: String,
+        /// The missing branch.
+        branch: String,
+    },
+
+    /// The server answered HTTP 404 (or another not-found status).
+    #[error("not found (HTTP {status}) at '{url}'")]
+    NotFound {
+        /// The URL that was requested.
+        url: String,
+        /// The HTTP status code.
+        status: u16,
+    },
+
+    /// The server answered with a redirect; redirects are never followed.
+    #[error("'{url}' redirected to '{location}'; update the manifest URL")]
+    Redirected {
+        /// The URL that was requested.
+        url: String,
+        /// The redirect target reported by the server.
+        location: String,
+    },
+
+    /// The remote could not be reached at all (DNS, connect, TLS, timeout).
+    #[error("'{url}' is unreachable: {cause}")]
+    Unreachable {
+        /// The URL or path that was requested.
+        url: String,
+        /// Underlying failure description.
+        cause: String,
+    },
+
+    /// The requested acquisition mode is declared but not implemented.
+    #[error("not implemented: {what}")]
+    NotImplemented {
+        /// Description of the unimplemented feature.
+        what: String,
+    },
+}
+
+impl AcquisitionError {
+    /// Returns `true` for errors that mean the remote has gone stale or is
+    /// unavailable: an HTTP 404, a redirect, an unreachable host, a missing
+    /// branch, or an unreachable pinned commit.
+    ///
+    /// Stale sources are warned about and skipped; they never fail a sync.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xzardgz::clients::rulesets::error::AcquisitionError;
+    ///
+    /// let e = AcquisitionError::NotFound { url: "https://x".into(), status: 404 };
+    /// assert!(e.is_stale());
+    /// let e = AcquisitionError::DigestMismatch {
+    ///     source_id: "s".into(), expected: "a".into(), actual: "b".into(),
+    /// };
+    /// assert!(!e.is_stale());
+    /// ```
+    pub fn is_stale(&self) -> bool {
+        matches!(
+            self,
+            AcquisitionError::NotFound { .. }
+                | AcquisitionError::Redirected { .. }
+                | AcquisitionError::Unreachable { .. }
+                | AcquisitionError::BranchNotFound { .. }
+                | AcquisitionError::CommitUnreachable { .. }
+        )
+    }
+
+    /// Returns `true` when the source should be skipped with a warning
+    /// rather than reported as rejected: stale remotes and unimplemented modes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xzardgz::clients::rulesets::error::AcquisitionError;
+    ///
+    /// let e = AcquisitionError::NotImplemented { what: "oci".into() };
+    /// assert!(e.is_skip());
+    /// ```
+    pub fn is_skip(&self) -> bool {
+        self.is_stale() || matches!(self, AcquisitionError::NotImplemented { .. })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -169,5 +310,86 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(msg.contains("unknown-source"));
+    }
+
+    #[test]
+    fn test_acquisition_error_is_stale_covers_remote_failures() {
+        let stale = [
+            AcquisitionError::NotFound {
+                url: "u".into(),
+                status: 404,
+            },
+            AcquisitionError::Redirected {
+                url: "u".into(),
+                location: "v".into(),
+            },
+            AcquisitionError::Unreachable {
+                url: "u".into(),
+                cause: "c".into(),
+            },
+            AcquisitionError::BranchNotFound {
+                source_id: "s".into(),
+                url: "u".into(),
+                branch: "b".into(),
+            },
+            AcquisitionError::CommitUnreachable {
+                source_id: "s".into(),
+                commit: "c".into(),
+            },
+        ];
+        for e in &stale {
+            assert!(e.is_stale(), "{e} must be stale");
+            assert!(e.is_skip(), "{e} must be skipped");
+        }
+    }
+
+    #[test]
+    fn test_acquisition_error_rejections_are_not_stale() {
+        let hard = [
+            AcquisitionError::SubdirRejected {
+                source_id: "s".into(),
+                subdir: "../x".into(),
+                reason: "r".into(),
+            },
+            AcquisitionError::SymlinkEscape {
+                source_id: "s".into(),
+                path: "p".into(),
+                target: "t".into(),
+            },
+            AcquisitionError::DigestMismatch {
+                source_id: "s".into(),
+                expected: "a".into(),
+                actual: "b".into(),
+            },
+            AcquisitionError::InvalidConfig {
+                source_id: "s".into(),
+                reason: "r".into(),
+            },
+        ];
+        for e in &hard {
+            assert!(!e.is_skip(), "{e} must not be a skip");
+        }
+    }
+
+    #[test]
+    fn test_acquisition_error_not_implemented_is_skip_but_not_stale() {
+        let e = AcquisitionError::NotImplemented { what: "oci".into() };
+        assert!(e.is_skip());
+        assert!(!e.is_stale());
+    }
+
+    #[test]
+    fn test_acquisition_error_non_string_key_display_mentions_key() {
+        let e = AcquisitionError::NonStringKey { key: "3562".into() };
+        assert!(e.to_string().contains("3562"));
+    }
+
+    #[test]
+    fn test_acquisition_error_redirected_display_contains_location() {
+        let e = AcquisitionError::Redirected {
+            url: "https://a".into(),
+            location: "https://b".into(),
+        };
+        assert!(e.to_string().contains("https://b"));
     }
 }

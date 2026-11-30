@@ -200,3 +200,162 @@ fn test_prompts_show_order_parses_correctly() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// sast scan
+// ---------------------------------------------------------------------------
+
+mod sast_scan {
+    use std::path::{Path, PathBuf};
+
+    use clap::{Parser, error::ErrorKind};
+    use xzardgz::cli::{Cli, Commands, SastCommands, SastOutputFormat, SastScanArgs};
+    use xzardgz::commands::sast::execute_with_writer;
+    use xzardgz::config::Config;
+
+    fn parse_args(argv: &[&str]) -> Result<SastScanArgs, clap::Error> {
+        let mut full = vec!["xzardgz", "sast", "scan"];
+        full.extend_from_slice(argv);
+        match Cli::try_parse_from(full)?.command {
+            Commands::Sast {
+                command: SastCommands::Scan(args),
+            } => Ok(args),
+            other => panic!("expected sast scan, got {other:?}"),
+        }
+    }
+
+    fn fixture_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("a.rs"),
+            "fn f() { md5::compute(b\"x\"); }\n",
+        )
+        .expect("write fixture");
+        dir
+    }
+
+    /// Run a scan through clap parsing and return what was written to the
+    /// stdout-equivalent writer.
+    fn run_to_string(argv: &[&str]) -> String {
+        let args = parse_args(argv).expect("args must parse");
+        let mut buf: Vec<u8> = Vec::new();
+        execute_with_writer(args, Config::default(), &mut buf).expect("scan must succeed");
+        String::from_utf8(buf).expect("utf8 output")
+    }
+
+    fn load_schema(rel: &str) -> serde_json::Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let text = std::fs::read_to_string(&path).expect("schema file must exist");
+        serde_json::from_str(&text).expect("schema must be JSON")
+    }
+
+    fn assert_schema_valid(schema_rel: &str, doc: &serde_json::Value) {
+        let schema = load_schema(schema_rel);
+        let validator = jsonschema::validator_for(&schema).expect("schema must compile");
+        let errors: Vec<String> = validator.iter_errors(doc).map(|e| e.to_string()).collect();
+        assert!(errors.is_empty(), "schema validation failed: {errors:?}");
+    }
+
+    #[test]
+    fn test_sast_scan_default_format_is_json_array_on_stdout() {
+        let dir = fixture_dir();
+        let out = run_to_string(&[dir.path().to_str().expect("utf8 path")]);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("stdout must be JSON");
+        let arr = v.as_array().expect("json format is an array");
+        assert!(!arr.is_empty(), "md5 fixture must yield a finding");
+    }
+
+    #[test]
+    fn test_sast_scan_sarif_format_is_schema_valid() {
+        let dir = fixture_dir();
+        let out = run_to_string(&[dir.path().to_str().expect("utf8 path"), "--format", "sarif"]);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("SARIF must be JSON");
+        assert_eq!(v["version"], "2.1.0");
+        assert_schema_valid("testdata/sarif/sarif-2.1.0.schema.json", &v);
+        let results = v["runs"][0]["results"].as_array().expect("results array");
+        assert!(!results.is_empty());
+    }
+
+    #[test]
+    fn test_sast_scan_cyclonedx_format_is_schema_valid() {
+        let dir = fixture_dir();
+        let out = run_to_string(&[
+            dir.path().to_str().expect("utf8 path"),
+            "--format",
+            "cyclonedx",
+        ]);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("BOM must be JSON");
+        assert_eq!(v["bomFormat"], "CycloneDX");
+        assert_schema_valid("testdata/cyclonedx/bom-1.7.schema.json", &v);
+    }
+
+    #[test]
+    fn test_sast_scan_output_flag_writes_file_and_not_stdout() {
+        let dir = fixture_dir();
+        let out_dir = tempfile::tempdir().expect("tempdir");
+        let out_file: PathBuf = out_dir.path().join("report.sarif");
+        let args = parse_args(&[
+            dir.path().to_str().expect("utf8 path"),
+            "--format",
+            "sarif",
+            "--output",
+            out_file.to_str().expect("utf8 path"),
+        ])
+        .expect("args must parse");
+        assert_eq!(args.format, SastOutputFormat::Sarif);
+        let mut buf: Vec<u8> = Vec::new();
+        execute_with_writer(args, Config::default(), &mut buf).expect("scan must succeed");
+        assert!(buf.is_empty());
+        let text = std::fs::read_to_string(&out_file).expect("output file must exist");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("file must be JSON");
+        assert_schema_valid("testdata/sarif/sarif-2.1.0.schema.json", &v);
+    }
+
+    #[test]
+    fn test_sast_scan_missing_path_is_usage_error() {
+        let err = Cli::try_parse_from(["xzardgz", "sast", "scan"]).expect_err("must fail");
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn test_sast_scan_invalid_format_is_usage_error() {
+        let err = Cli::try_parse_from(["xzardgz", "sast", "scan", ".", "--format", "yaml"])
+            .expect_err("must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn test_sast_scan_invalid_severity_is_usage_error() {
+        let err = Cli::try_parse_from(["xzardgz", "sast", "scan", ".", "--severity", "bogus"])
+            .expect_err("must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn test_sast_scan_plan_severity_levels_filter_findings() {
+        let dir = fixture_dir();
+        let p = dir.path().to_str().expect("utf8 path");
+        let all: Vec<serde_json::Value> =
+            serde_json::from_str(&run_to_string(&[p, "--severity", "info"])).expect("json");
+        let high: Vec<serde_json::Value> =
+            serde_json::from_str(&run_to_string(&[p, "--severity", "high"])).expect("json");
+        assert!(high.len() <= all.len());
+        assert!(high.iter().all(|m| m["severity"] == "ERROR"));
+    }
+
+    /// Scan the repository's own `src/scanner/sast` tree with the builtin
+    /// rules and validate the SARIF output against the vendored schema.
+    #[test]
+    fn test_sast_scan_self_scan_sarif_is_schema_valid() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/scanner/sast");
+        let out = run_to_string(&[
+            target.to_str().expect("utf8 path"),
+            "--format",
+            "sarif",
+            "--severity",
+            "info",
+        ]);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("SARIF must be JSON");
+        assert_schema_valid("testdata/sarif/sarif-2.1.0.schema.json", &v);
+    }
+}

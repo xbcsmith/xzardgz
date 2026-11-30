@@ -19,8 +19,13 @@ generated SARIF 2.1.0 output.
 
 ## Notes
 
-The SARIF 2.1.0 schema is maintained by OASIS and the Microsoft SARIF SDK. The
-`$id` in the vendored file is
-`https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json`.
+The vendored file declares
+`"$schema": "https://json-schema.org/draft/2020-12/schema"` and has no `$id`
+keyword. Its definitions live under the legacy `definitions` keyword and are
+referenced with in-document `#/definitions/...` pointers. The provenance row
+above records the origin as originally vendored and has not been re-verified
+byte-for-byte against upstream. `tests/sast_phase0.rs` verifies only that the
+file is valid JSON and a valid JSON Schema document.
 
-The schema is self-contained and does not reference external sub-schemas.
+The schema is self-contained: every `$ref` is an in-document pointer and no
+external sub-schemas are required.

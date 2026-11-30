@@ -2,8 +2,8 @@
 
 ## Overview
 
-This document describes the implementation of two modules that form the
-front-end of the SAST rule compilation pipeline:
+This document describes the two modules that form the front-end of the SAST rule
+compilation pipeline:
 
 - `src/scanner/sast/rule/compat.rs` -- the compatibility gate
 - `src/scanner/sast/rule/parse.rs` -- the rule schema compiler
@@ -13,160 +13,129 @@ semgrep-dialect YAML file) into a `CompileOutcome`: either a typed intermediate
 representation (`RuleIr`) ready for the engine, or a `Skipped` record explaining
 why the rule cannot be executed by this engine version.
 
-## Module Responsibilities
+## Order of operations
 
-### compat.rs
+`compile_rule` runs in this order:
 
-The compatibility gate is a pure inspection pass. It takes a `RuleSchema` and
-returns `Vec<SkipReason>`. An empty vec means the rule is fully supported; any
-non-empty vec causes the entire rule to be skipped without partial evaluation.
+1. Validate the rule id against `^[a-zA-Z0-9._-]+$`. A bad id is an error even
+   for rules that would otherwise be gated.
+2. Reject `patterns:`-only constructs at the rule root.
+3. Reject an unknown `mode` value.
+4. Reject more than one formula root.
+5. Validate and compile the formula tree (all tree invariants below). Errors
+   here are returned even when the rule would later be gated.
+6. Run the compatibility gate; return `Skipped` if any reason is found.
+7. Require a formula root. This check is deliberately after the gate because
+   `mode: taint`, `join`, and `extract` rules legitimately have no
+   `pattern`/`patterns` root and must be skipped, not rejected.
+8. Assemble the `RuleIr`.
 
-The gate enforces the following exclusions:
+## compat.rs
 
-| Construct                   | Skip reason            | Notes                                           |
-| --------------------------- | ---------------------- | ----------------------------------------------- |
-| `mode: taint`               | `TaintMode`            | Deferred to sast_taint_mode_implementation_plan |
-| `mode: join`                | `JoinMode`             | Not planned                                     |
-| `mode: extract`             | `ExtractMode`          | Not planned                                     |
-| `mode: step`                | `StepMode`             | Not planned                                     |
-| `fix-regex` field           | `FixRegex`             | Requires regex substitution engine              |
-| `pattern-propagators`       | `PatternPropagators`   | Requires taint plumbing                         |
-| Deep expression `<... ...>` | `DeepExpression`       | Requires special AST traversal                  |
-| Typed metavar `(T $X)`      | `TypedMetavariable`    | Requires type inference                         |
-| `metavariable-analysis`     | `MetavariableAnalysis` | Requires external analyzer                      |
-| No supported language       | `NoSupportedLanguage`  | Only Rust, regex, generic supported             |
+The gate is a pure inspection pass. It takes a `RuleSchema` and returns
+`Vec<SkipReason>`. An empty vec means the rule is supported. Any non-empty vec
+causes the entire rule to be skipped; a gated rule is never partially evaluated.
 
-Reasons are deduplicated before being returned: if two pattern terms both
-contain deep expressions, only one `DeepExpression` entry appears. Deduplication
-uses `std::mem::discriminant`, which avoids requiring `PartialEq` on
-`SkipReason` while correctly handling all variants including
-`NoSupportedLanguage(Vec<String>)`.
+| Construct                                                        | Skip reason             |
+| ---------------------------------------------------------------- | ----------------------- |
+| `mode: taint`                                                    | `TaintMode`             |
+| `mode: join`                                                     | `JoinMode`              |
+| `mode: extract`                                                  | `ExtractMode`           |
+| `mode: step`                                                     | `StepMode`              |
+| `fix-regex`                                                      | `FixRegex`              |
+| `pattern-propagators` (root or any term)                         | `PatternPropagators`    |
+| Deep expression `<... ...>` in a pattern string                  | `DeepExpression`        |
+| Typed metavariable `(Type $X)` in a pattern string               | `TypedMetavariable`     |
+| `metavariable-analysis`                                          | `MetavariableAnalysis`  |
+| `metavariable-comparison` outside the closed grammar or bad base | `UnsupportedComparison` |
+| No language in `languages` that the engine supports              | `NoSupportedLanguage`   |
 
-Pattern string scanning (deep expression and typed metavar detection) is applied
-to semgrep `pattern` fields only. `pattern-regex` fields contain literal regular
-expressions and are intentionally excluded; the `<...` and `(T $X)` constructs
-have unrelated or different meanings inside regular expressions.
+`RecursionLimitExceeded` is a runtime reason produced by the engine, not by the
+gate. Mode matching is case-insensitive. `mode: search` is the default and is
+not gated.
 
-### parse.rs
+Every pattern string in the formula tree is scanned: the root `pattern`, and for
+each term in `patterns` or `pattern-either` (recursing through nested
+`pattern-either`) the `pattern`, `pattern-inside`, `pattern-not`,
+`pattern-not-inside`, and the `pattern` of `metavariable-pattern`. Regex strings
+(`pattern-regex`, `metavariable-regex`) are never scanned for pattern syntax.
 
-The rule compiler converts a `RuleSchema` to a `CompileOutcome`. Compilation
-proceeds in five ordered steps:
+A `base` option on `metavariable-comparison` outside `2..=36` is reported as
+`UnsupportedComparison`, because `i64::from_str_radix` panics for such bases.
 
-1. Run the compatibility gate; return `Skipped` immediately if any reasons are
-   found.
-2. Validate the rule id against `^[a-zA-Z0-9._-]+$` using a char-by-char scan
-   (no `regex` crate dependency introduced).
-3. Count formula roots. Exactly one of `pattern`, `patterns`, `pattern-either`,
-   or `pattern-regex` must be present.
-4. Compile the formula to an `ir::Formula` value.
-5. Assemble and return the `RuleIr` node.
+Reasons are deduplicated by equality: `SkipReason` derives `PartialEq` and `Eq`,
+so `NoSupportedLanguage` values with different language lists are distinct.
+`SkipReason` implements `Display` through `thiserror`.
 
-## Formula Compilation
+### Limits of the textual detectors
 
-The four formula root types compile as follows:
+- Contents of double-quoted string literals are blanked before detection, so
+  `log("<... $X ...>")` is not flagged.
+- Deep expression: an opening `<...` followed later by a closing `...>`. The
+  type-argument ellipsis `Foo<...>` is not a deep expression and is not flagged.
+- Typed metavariable: only the `(Type $X)` form, where `Type` is an identifier
+  path that may contain `::`, `<`, and `>`. Rust keywords such as `mut`, `ref`,
+  `dyn`, and `move` are excluded so `(mut $X)` is not flagged. The `($X : Type)`
+  form is not detected because it is indistinguishable from a one-parameter
+  function signature such as `fn f($X: Type)`. The detector may miss some typed
+  metavariables; it is tuned to avoid false positives that would hide valid
+  rules.
 
-- `pattern: <string>` produces `Formula::Leaf(Leaf::Pattern(s))`
-- `pattern-regex: <string>` produces `Formula::Leaf(Leaf::Regex(s))`
-- `pattern-either: [terms]` produces `Formula::Or(branches)` where each branch
-  is compiled by `compile_term`
-- `patterns: [terms]` produces
-  `Formula::And { conjuncts, negations, conditions, focus }` via
-  `compile_patterns`
+## parse.rs
 
-### Bucket Distribution in compile_patterns
+### Invariants enforced
 
-Each `PatternTerm` inside a `patterns` list may simultaneously contribute to
-multiple buckets. Processing is additive, not exclusive:
+- Rule id matches `^[a-zA-Z0-9._-]+$` exactly. `/` is rejected (no embedded rule
+  or fixture uses it).
+- At most one formula root; exactly one for any rule that passes the gate.
+- `pattern-not`, `pattern-not-inside`, `pattern-inside`, `metavariable-regex`,
+  `metavariable-pattern`, `metavariable-comparison`, `metavariable-analysis`,
+  and `focus-metavariable` are legal only as terms of a `patterns:` list. At the
+  rule root (captured through `RuleSchema::extra`) or as an item of any
+  `pattern-either` list they return `RuleParseError::MisplacedConstruct`.
+- A single pattern term carries at most one positive construct (`pattern`,
+  `pattern-inside`, `pattern-regex`, `pattern-either`); more is an `Invariant`
+  error rather than silently dropping the extras.
+- `patterns:` is non-empty and has at least one positive term.
+- `pattern-either:` is non-empty and each item has exactly one positive
+  construct.
+- `mode`, if present, is one of `search`, `taint`, `join`, `extract`, `step`.
 
-- A term with `pattern` contributes a conjunct.
-- The same term may also have `metavariable-regex`, adding a condition.
-- A separate term with only `pattern-not` contributes a negation.
-- A term with `focus-metavariable` extends the focus list.
+Note that real Semgrep also accepts `pattern-inside` as an item of a
+`pattern-either` nested in `patterns:`. This engine rejects it by design (a
+typed error rather than silent handling); rules that need it will surface as
+parse errors.
 
-This matches the semgrep semantics where `patterns` is an implicit `AND` over
-all its terms, with negation and conditions as annotations on the conjunction.
+Unknown keys inside a pattern term (for example `pattern-not-regex`) are still
+ignored by serde and are not diagnosed; only unknown keys at the rule root that
+are on the misplaced-construct list are rejected.
 
-### Invariants Enforced
+### Formula compilation
 
-- Empty `patterns` list: `Err(Invariant)` with message explaining that the list
-  must not be empty.
-- `patterns` with no positive term (only `pattern-not` items): `Err(Invariant)`.
-- Multiple formula roots (e.g., both `pattern` and `patterns`): `Err(Schema)`.
-- Zero formula roots: `Err(Schema)`.
-- Invalid rule id: `Err(InvalidId)`.
+- `pattern` -> `Formula::Leaf(Leaf::Pattern)`
+- `pattern-regex` -> `Formula::Leaf(Leaf::Regex)`
+- `pattern-either` -> `Formula::Or`
+- `patterns` -> `Formula::And { conjuncts, negations, conditions, focus }`
 
-## Error Handling
+Terms in `patterns:` contribute additively: a term may carry one positive
+construct together with `metavariable-*` conditions.
 
-Both modules use `thiserror`-derived error types from
-`src/scanner/sast/error.rs`. No `unwrap()` or `expect()` calls appear without a
-justification comment. The only `unwrap_or_default()` used is on
-`Option<String>` when building a `MetavarPattern` condition from a term that has
-neither `pattern` nor `pattern_regex` -- the resulting empty string is a safe,
-semantically inert default in that context.
+## Test coverage
 
-## Typed Metavariable Detection
+compat.rs has one test per `SkipReason` variant the gate emits, asserting that
+the exact reason is returned (not merely that the call succeeds), plus negative
+tests: a normal multi-term rule, `mode: search`, a plain `fix`, type-argument
+ellipsis, deep-expression text inside a string literal, regex strings, `base`
+values 2/10/16/36 accepted and 0/1/37/100 gated, and ordinary Rust with
+metavariables that must not be flagged as typed.
 
-The typed-metavariable check implements the regex
-`\([A-Za-z_][A-Za-z0-9_]* \$[A-Z_][A-Z0-9_]*\)` as a manual byte-level state
-machine, avoiding a runtime `regex` crate dependency. The algorithm:
+parse.rs has a valid and an invalid test for each invariant: id charset
+(including `/`), misplaced constructs at the root and in `pattern-either`
+(including nested), single positive construct per term, empty `pattern-either`,
+unknown `mode`, and gate ordering (bad id and misplaced construct are errors for
+gated rules; taint rule without a root is skipped).
 
-1. Scan for `(`.
-2. Match `TypeName: [A-Za-z_][A-Za-z0-9_]*`.
-3. Expect `$`.
-4. Match `METAVAR: [A-Z_][A-Z0-9_]*`.
-5. Expect `)`.
+## Related modules
 
-On any mismatch the scanner advances `i` by one and retries from the next `(`.
-
-## Test Coverage
-
-### compat.rs (16 tests)
-
-One test per invariant, covering both positive and negative cases:
-
-- Mode tests: `taint`, `join`, `extract`, `step` each skipped; `None` not
-  skipped.
-- Feature tests: `fix-regex`, `pattern-propagators` (top level), deep expression
-  (top-level pattern and inside a patterns term), typed metavar,
-  `metavariable-analysis`.
-- Language tests: `cobol` triggers `NoSupportedLanguage`; `rust`, `regex`,
-  `generic` each pass.
-- Deduplication test: two terms both containing deep expressions produce exactly
-  one `DeepExpression` reason.
-
-### parse.rs (15 tests)
-
-- Formula root tests: `pattern`, `pattern-regex`, `patterns` with negation,
-  `pattern-either`.
-- Error tests: no formula root, multiple roots, invalid id (space in id), empty
-  id, empty patterns list, patterns with no positive term.
-- Compat delegation: taint mode produces `Skipped` outcome, not an error.
-- Bucket tests: focus metavariable collected into `And.focus`; metavar-regex
-  condition collected into `And.conditions`.
-- Integration tests: round-trip YAML parse + compile; malformed YAML returns
-  `Yaml` error.
-
-## Relation to Broader SAST Pipeline
-
-The parse/compat layer sits between YAML deserialization and engine execution:
-
-```text
-YAML string
-    -> serde_yaml -> RuleFile
-    -> compile_rule_file -> Vec<Result<CompileOutcome>>
-        -> check_compat (compat.rs)    // gate pass
-        -> compile_rule (parse.rs)     // schema -> IR
-    -> engine (engine/) -> findings
-```
-
-Rules that produce `Skipped` outcomes are surfaced in the scan report as
-unsupported-rule diagnostics. They do not cause the overall scan to fail.
-
-## Future Work
-
-- Deep expression support requires extending the engine with a recursive descent
-  matcher that can match across intervening statements.
-- Typed metavariable support requires hooking into the `ast-grep` type resolver,
-  which is language-specific.
-- Additional mode support (`taint`, `join`) is tracked in
-  `sast_taint_mode_implementation_plan.md`.
+`metadata.rs` deserialization behavior is described in
+`phase1_foundation_implementation.md`.

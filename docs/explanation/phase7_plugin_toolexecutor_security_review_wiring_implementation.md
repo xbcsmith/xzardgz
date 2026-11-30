@@ -5,300 +5,222 @@
 Phase 7 adds three integration surfaces that expose the SAST engine to the rest
 of the system:
 
-1. **SastScanPlugin** - a first-class plugin that scores, filters, and reports
-   SAST findings using the confidence scoring pipeline.
-2. **SastTool** - a tool executor entry that allows the agent harness to invoke
-   SAST scans as tool calls during AI-driven workflows.
-3. **Security review SAST pre-pass** - an optional pre-pass wired into
-   `SecurityReviewPlugin` that folds SAST signals into the finding score before
-   the AI completion call is made.
+1. **SastScanPlugin** (`src/plugins/sast_scan/`) - a standalone `WorkflowPlugin`
+   that scans the workspace repository, scores each match, and writes Markdown,
+   JSON, SARIF, and CycloneDX reports.
+2. **SastTool** (`src/tools/sast_tool.rs`) - a `ToolExecutor` named `sast_scan`
+   that lets an agent run a scan during a tool-calling session.
+3. **Security review SAST pre-pass** (`src/plugins/security_review/plugin.rs`) -
+   an optional, synchronous, deterministic pass that turns SAST matches into
+   `security_review` findings. It needs no AI provider.
 
-Together these surfaces make SAST results available at three distinct points in
-the pipeline: standalone plugin output, structured tool call output, and blended
-security review signal input.
+Both plugins import only from `src/scanner/sast/`; neither `sast_tool.rs` nor
+the plugins import from `src/clients/`.
 
 ## SastScanPlugin
 
-Source: `src/plugins/sast_scan/mod.rs`
+### Configuration
 
-The plugin follows the same lifecycle as `SecurityReviewPlugin` and
-`TechnicalReviewPlugin`. Its `execute` method performs the following steps in
-order.
+`SastScanConfig` (`src/plugins/sast_scan/config.rs`, wired as
+`Config::sast_scan`) has exactly these fields:
 
-### Rule resolution
+| Field                  | Type          | Default                                  |
+| ---------------------- | ------------- | ---------------------------------------- |
+| `enabled`              | `bool`        | `true`                                   |
+| `rulesets`             | `Vec<String>` | `["builtin:crypto", "builtin:security"]` |
+| `severity_threshold`   | `String`      | `"warning"`                              |
+| `max_findings`         | `usize`       | `500`                                    |
+| `report_formats`       | `Vec<String>` | `["json"]`                               |
+| `ai_confidence_weight` | `f64`         | `0.5`                                    |
+| `ai_analysis_enabled`  | `bool`        | `false`                                  |
+| `confidence_threshold` | `f64`         | `0.5`                                    |
 
-```text
-resolve_rules(ResolveConfig { rulesets: config.sast_rulesets, .. })
-    -> Vec<NamespacedRule>
-```
+`ai_confidence_weight` defaults to `0.5`, the same value every other scoring
+plugin uses. It has no effect unless `ai_analysis_enabled` is `true`. Engine
+behaviour (timeouts, `jobs`, file-size and per-file match limits) comes from the
+separate top-level `sast:` block (`Config::sast`, a `SastEngineConfig`).
 
-The resolver checks each entry in `config.sast_rulesets` against the built-in
-ruleset registry. Entries prefixed with `builtin:` are loaded from the embedded
-ruleset store. Bare paths are loaded from the filesystem as external rulesets.
-When `sast_rulesets` is empty the resolver falls back to `builtin:crypto` and
-`builtin:security`.
-
-### Engine scan
-
-```text
-SastEngine::new(SastEngineConfig { jobs: config.jobs, .. })
-    .with_rules(rules)
-    .scan(&workspace_root)
-    -> SastScanReport { matches: Vec<SastMatch> }
-```
-
-The engine is configured from `SastScanConfig` fields. `workspace_root` is the
-path supplied by the plugin runner.
-
-### Result construction
-
-Each `SastMatch` is wrapped in a `SastScanResult`:
+### Execution flow
 
 ```text
-SastScanResult {
-    rule_id:    match.rule_id.clone(),
-    severity:   match.severity,
-    confidence: match.confidence,
-    metadata:   match.metadata.clone(),
-    ..
-}
+enabled? -> resolve_rules(config.rulesets) -> SastEngine::new(ctx.config.sast)
+         -> with_rules -> scan(workspace repo_dir)
+         -> severity filter -> max_findings cap
+         -> score each match (one-match SastScanResult, ai_score = None)
+         -> scored.retain(has_violations() || blended >= confidence_threshold)
+         -> aggregate SastScanResult from retained matches
+         -> write sast_scan.md (+ json / sarif / cyclonedx) -> PluginOutput
 ```
 
-### Confidence scoring
+The confidence filter is the per-finding `retain` shape required by
+`src/plugins/AGENTS.md`. A run in which every match is below the threshold still
+writes a report with zero matches; the summary then reads
+`sast_scan: 0 finding(s) (N below confidence threshold X)`.
 
-```text
-ConfidenceScorer::new(ScoringConfig {
-    review_violations: false,
-    ai_confidence_weight: config.ai_confidence_weight,
-    ai_analysis_enabled:  config.ai_analysis_enabled,
-})
-.score(&sast_scan_result)
--> ScoredResult { blended_score, static_score, ai_score, has_violations }
-```
+### Outputs
 
-`review_violations` is always `false` for this plugin. An `AbsoluteViolation`
-floors the static score to `0.0` and short-circuits signal processing.
+- `sast_scan.md` is always written and registered under report key `markdown`.
+- Each entry of `report_formats` adds a file: `json` writes `sast_scan.json`
+  (the serialised retained `SastMatch` list), `sarif` writes `sast_scan.sarif`
+  (via `scanner::sast::output::sarif::render_sarif`), and `cyclonedx` writes
+  `sast_scan.cdx.json`. Unknown formats add a diagnostic warning and are
+  skipped. Every written file is listed in `written_files` and `report_paths`.
+- `PluginOutput` has no field that holds a report body, so `summary` stays a
+  one-line digest and the Markdown is read from the `markdown` report path. One
+  `PluginFinding` per retained match is added to `findings` (kind = rule id,
+  tags = CWE ids, scoring audit fields set) and `risk_band` is derived from
+  them.
+- Scores `match_count`, `static_score`, and `blended_score` are recorded.
 
-### Threshold filtering
+Recoverable failures (rule resolution, engine construction, scan, I/O) return
+`PluginOutput::failure`. The plugin makes no AI provider call.
 
-A result is retained when:
+## SastScanResult scoring
 
-```text
-result.has_violations() || result.blended_score >= config.confidence_threshold
-```
+`SastScanResult` (`src/plugins/sast_scan/scoring.rs`) has the fields `matches`,
+`ruleset_ids`, `scan_root`, and `duration_ms`, and implements `ScoringInput`.
+Per-match signal derivation lives in the public function `signal_for_match`,
+which `SastScanResult::signals()` maps over its matches and which the
+`security_review` pre-pass reuses so both plugins score a match identically:
 
-Results that triggered an `AbsoluteViolation` satisfy `has_violations()` and are
-always retained regardless of threshold.
+| Condition                                                  | Signal                          |
+| ---------------------------------------------------------- | ------------------------------- |
+| `severity == Error` and CWE-326, CWE-327, or CWE-328 found | `AbsoluteViolation`             |
+| otherwise `confidence == High`                             | `Positive { weight: 0.3 }`      |
+| otherwise `confidence == Low`                              | `Negative { weight: 0.2 }`      |
+| `Medium` or `Unknown` confidence                           | none (static score stays `1.0`) |
 
-### Report generation
-
-Retained results are sorted by severity (Error before Warning before Info) then
-by `rule_id`. The report is rendered as a Markdown string grouped by severity
-heading. Each entry includes the rule identifier, matched file path, line range,
-and blended confidence score.
-
-### Return value
-
-```text
-PluginOutput {
-    plugin_name: "sast_scan",
-    findings:    Vec<PluginFinding>,
-    report:      String,  // Markdown
-    metadata:    HashMap<String, Value>,
-}
-```
-
-## SastScanResult Scoring
-
-Source: `src/plugins/sast_scan/scoring.rs`
-
-`SastScanResult` implements `ScoringInput`. The table below lists every signal
-the implementation can emit, in evaluation order.
-
-| Signal variant      | Label / Reason                            | Weight            | Condition                                                            |
-| ------------------- | ----------------------------------------- | ----------------- | -------------------------------------------------------------------- |
-| `AbsoluteViolation` | `"SAST [{rule_id}]: {cwes}"`              | (floors to `0.0`) | Metadata contains CWE-326, CWE-327, or CWE-328 AND severity == Error |
-| `Positive`          | `"high-confidence sast match: {rule_id}"` | `0.3`             | confidence == High AND AbsoluteViolation was NOT emitted             |
-| `Negative`          | `"low-confidence sast match: {rule_id}"`  | `0.2`             | confidence == Low                                                    |
-
-Matches with `confidence == Medium` or `confidence == Unknown` emit no signal.
-
-### context_for_ai
-
-`SastScanResult::context_for_ai()` returns a structured string used as
-supplemental context in AI completion prompts when `ai_analysis_enabled` is
-`true`:
-
-```text
-SAST finding: {rule_id} ({severity})
-File: {path}:{start_line}-{end_line}
-CWEs: {comma-separated CWE list, or "none"}
-Message: {rule_message}
-```
-
-### plugin_name
-
-`SastScanResult::plugin_name()` returns `"sast_scan"`.
+`context_for_ai()` returns a one-line summary (duration, match count, error and
+warning counts, rulesets, scan root) and `plugin_name()` returns `"sast_scan"`.
+`review_violations` is `false`; see `docs/reference/confidence_scoring.md`.
 
 ## SastTool
 
-Source: `src/tools/sast.rs`
+`SastTool` is a unit struct registered in `build_read_only_registry`
+(`src/tools/registry.rs`), so the read-write and subagent registries include it.
+It accepts `path` (required), `rulesets`, `format` (`json`, `sarif`,
+`cyclonedx`), `severity_threshold`, and `jobs`. `execute` returns
+`ToolResult::failure` (never `Err`) when `path` is missing, when `path` does not
+exist or is not a directory, or when rule resolution, engine setup, scan, or
+serialisation fails. Results are capped at 500 matches. See
+`docs/explanation/sast_tool_implementation.md`.
 
-`SastTool` implements the `ToolExecutor` trait and registers as the
-`"sast_scan"` tool in the agent harness tool registry.
+## Security review SAST pre-pass
 
-### Tool definition
+### SecurityReviewConfig fields
 
-| Parameter            | Type            | Required | Description                                                  |
-| -------------------- | --------------- | -------- | ------------------------------------------------------------ |
-| `path`               | `string`        | yes      | Workspace root path to scan                                  |
-| `rulesets`           | `array[string]` | no       | Ruleset identifiers; defaults to built-in crypto + security  |
-| `format`             | `string`        | no       | Output format: `"json"` (default), `"sarif"`, `"cyclonedx"`  |
-| `severity_threshold` | `string`        | no       | Minimum severity: `"info"`, `"warning"` (default), `"error"` |
-| `jobs`               | `integer`       | no       | Worker thread count; `0` selects automatic (default)         |
+| Field                     | Type          | Default                                  |
+| ------------------------- | ------------- | ---------------------------------------- |
+| `sast_enabled`            | `bool`        | `false`                                  |
+| `sast_rulesets`           | `Vec<String>` | `["builtin:crypto", "builtin:security"]` |
+| `sast_severity_threshold` | `String`      | `"warning"`                              |
 
-### Execute flow
+`sast_severity_threshold` accepts `info`, `warning`, or `error` and is validated
+only when `sast_enabled` is `true`.
 
-```text
-SastTool::execute(params)
-    |
-    +-- validate path is within allowed workspace roots
-    |
-    +-- resolve_rules(rulesets)
-    |
-    +-- SastEngine::new(config).with_rules(rules).scan(path)
-    |
-    +-- filter matches by severity_threshold
-    |
-    `-- serialize to requested format -> ToolOutput { content: String }
-```
+### Behaviour
 
-### Boundary enforcement
+`run_sast_prepass(ctx, config)` is a plain synchronous `fn`. It builds the
+engine from a clone of `ctx.config.sast` (so the user's `sast:` block applies),
+resolves `sast_rulesets`, scans `ctx.workspace.paths.repo_dir()`, and keeps
+matches at or above `sast_severity_threshold`. Any failure logs a
+`tracing::warn!` and yields no matches; the run is never failed.
 
-`SastTool` does not import anything from `src/clients/`. Network calls are the
-responsibility of the caller. The tool is a pure scan-and-serialize unit that
-operates entirely on the local filesystem.
+Each match is converted with `SecurityReviewFinding::from_sast_match`:
 
-## SecurityReview SAST Pre-pass
+| `SastMatch`                       | `SecurityReviewFinding`                          |
+| --------------------------------- | ------------------------------------------------ |
+| `rule_id`                         | `sarif_rule_id`, `sast.rule_id`, evidence prefix |
+| `message`                         | `evidence`, `impact` (whitespace collapsed)      |
+| `severity` Error / Warning / Info | `High` / `Medium` / `Low`                        |
+| `confidence`                      | finding `confidence` 0.9 / 0.7 / 0.5 / 0.6       |
+| `path`, `start.line`              | `file`, `line`                                   |
+| first `metadata.cwe` / `owasp`    | `cwe`, `owasp`                                   |
+| `fix`                             | `remediation` (when present)                     |
+| `signal_for_match`                | `sast: Some(SastOrigin { rule_id, signals })`    |
 
-Source: `src/plugins/security_review/mod.rs`
+The category is always `"sast"`. A finding with `sast` set emits only its SAST
+signals from `ScoringInput::signals()` (the severity heuristic calibrated for AI
+findings is skipped) and is scored with no AI leg, so blended equals static.
+SAST findings are placed ahead of AI findings, then pass through the same
+confidence filter (`AbsoluteViolation` bypasses it), `severity_threshold`, and
+`max_findings` steps as AI findings. They therefore appear in the Markdown,
+JSON, and SARIF reports and in `PluginOutput.findings`. The conversion happens
+before the single-session / batched-session split, so both execution paths
+report SAST findings identically.
 
-### New SecurityReviewConfig fields
+In single-session mode the AI prompt also receives a note that N SAST findings
+were already recorded.
 
-Three fields are added to `SecurityReviewConfig` to control the pre-pass:
+### SAST-only mode
 
-| Field                     | Type          | Default     | Description                                                    |
-| ------------------------- | ------------- | ----------- | -------------------------------------------------------------- |
-| `sast_enabled`            | `bool`        | `false`     | When `true`, run SAST engine before the AI completion call     |
-| `sast_rulesets`           | `Vec<String>` | `[]`        | Rulesets to use in the pre-pass; empty falls back to built-ins |
-| `sast_severity_threshold` | `String`      | `"warning"` | Minimum SAST severity to fold into signals                     |
+When `sast_enabled` is `true` and `ai_analysis_enabled` is `false`, the AI
+session is skipped entirely: no provider method is called and the tool-support
+check is not made. The report contains only SAST findings. With `sast_enabled`
+set to `false`, `ai_analysis_enabled = false` keeps its prior meaning (the AI
+session still runs and only the confidence blend is disabled).
 
-### run_sast_prepass
+`ScanResult.findings` (the pattern registry) is not consumed by the
+`security_review` plugin, so "alongside" means alongside AI findings.
 
-```text
-run_sast_prepass(workspace_root, config)
-    |
-    +-- resolve_rules(config.sast_rulesets)
-    |
-    +-- SastEngine::new(..).with_rules(rules).scan(workspace_root)
-    |
-    +-- filter matches by sast_severity_threshold
-    |
-    `-- for each match:
-            score match via SastScanResult scoring rules
-            -> Vec<ScoringSignal>
-```
+## Tests
 
-### Signal merging
+### `src/plugins/sast_scan/scoring.rs`
 
-The signals produced by `run_sast_prepass` are prepended to the signal list
-before the OSV dependency signals and the AI completion call:
+- `test_sast_scan_result_high_confidence_emits_positive_signal`
+- `test_sast_scan_result_low_confidence_emits_negative_signal`
+- `test_sast_scan_result_medium_confidence_emits_no_signal`
+- `test_sast_scan_result_cwe327_error_emits_absolute_violation`
+- `test_sast_scan_result_cwe327_warning_does_not_emit_absolute_violation`
+- `test_sast_scan_result_cwe326_error_scores_has_violations_and_floors_static`
+- `test_signal_for_match_matches_signals_for_single_match_result`
+- `test_signal_for_match_cwe_error_without_cwe_list_falls_back_to_confidence`
+- `test_ai_confidence_weight_shifts_blended_score`
+- `test_ai_analysis_disabled_yields_none_ai_score_and_blended_equals_static`
+- plus `plugin_name` and `context_for_ai` tests
 
-```text
-signals = sast_prepass_signals
-        + osv_dependency_signals
-        + ai_completion_signals
-```
+### `src/plugins/sast_scan/plugin.rs`
 
-The merged list is then folded by `ConfidenceScorer` using the
-`SecurityReviewConfig` scoring settings (`review_violations: false`,
-`ai_confidence_weight`, `ai_analysis_enabled`). An `AbsoluteViolation` from a
-SAST match will floor the finding score to `0.0` and short-circuit the fold,
-regardless of subsequent OSV or AI signals.
+- `test_absolute_violation_passes_filter_regardless_of_threshold` (runs the
+  plugin with `confidence_threshold = 1.0` on a `Des::new` fixture)
+- `test_sast_scan_plugin_run_on_fixture_workspace_report_has_rule_id_and_message`
+- `test_sast_scan_plugin_run_low_confidence_match_below_threshold_is_dropped_but_report_written`
+- `test_sast_scan_plugin_run_low_confidence_match_at_default_threshold_is_retained`
+- `test_sast_scan_plugin_run_with_json_and_sarif_formats_writes_both_files`
+- `test_sast_scan_plugin_run_with_default_formats_writes_json_not_sarif`
+- `test_sast_scan_plugin_run_with_unsupported_format_adds_diagnostic`
+- `test_sast_scan_plugin_run_honours_sast_engine_config_from_context`
+- static metadata, disabled-run, and `severity_passes_threshold` tests
 
-## Configuration
+### `src/tools/sast_tool.rs`
 
-All new configuration fields with their types and defaults:
+See `docs/explanation/sast_tool_implementation.md`.
 
-| Struct                 | Field                     | Type          | Default     |
-| ---------------------- | ------------------------- | ------------- | ----------- |
-| `SastScanConfig`       | `confidence_threshold`    | `f64`         | `0.5`       |
-| `SastScanConfig`       | `ai_confidence_weight`    | `f64`         | `0.5`       |
-| `SastScanConfig`       | `ai_analysis_enabled`     | `bool`        | `false`     |
-| `SastScanConfig`       | `sast_rulesets`           | `Vec<String>` | `[]`        |
-| `SastScanConfig`       | `jobs`                    | `usize`       | `0`         |
-| `SecurityReviewConfig` | `sast_enabled`            | `bool`        | `false`     |
-| `SecurityReviewConfig` | `sast_rulesets`           | `Vec<String>` | `[]`        |
-| `SecurityReviewConfig` | `sast_severity_threshold` | `String`      | `"warning"` |
+### `src/plugins/security_review/`
 
-## Testing
-
-The following tests are required by AGENTS.md. All tests must follow the naming
-convention `test_<function>_<condition>_<expected>`.
-
-### Scoring unit tests
-
-Located in `src/plugins/sast_scan/scoring.rs`:
-
-| Test name                                                       | Coverage                                                                 |
-| --------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `test_score_sast_result_cwe_326_error_emits_absolute_violation` | CWE-326 + Error severity produces AbsoluteViolation, static score == 0.0 |
-| `test_score_sast_result_high_confidence_emits_positive_signal`  | High confidence without CWE produces Positive(0.3)                       |
-| `test_score_sast_result_low_confidence_emits_negative_signal`   | Low confidence produces Negative(0.2)                                    |
-
-### Plugin fixture test
-
-Located in `src/plugins/sast_scan/mod.rs`:
-
-| Test name                                               | Coverage                                                                       |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `test_sast_scan_plugin_on_fixture_dir_returns_findings` | Full plugin pipeline against a fixture directory containing a known rule match |
-
-### Tool tests
-
-Located in `src/tools/sast.rs`:
-
-| Test name                                                | Coverage                                                         |
-| -------------------------------------------------------- | ---------------------------------------------------------------- |
-| `test_sast_tool_execute_on_empty_dir_returns_empty_json` | Execute returns valid empty JSON on a directory with no matches  |
-| `test_sast_tool_execute_rejects_path_outside_workspace`  | Boundary enforcement returns an error for out-of-workspace paths |
-
-### Security review smoke test
-
-Located in `src/plugins/security_review/mod.rs`:
-
-| Test name                                                      | Coverage                                             |
-| -------------------------------------------------------------- | ---------------------------------------------------- |
-| `test_security_review_sast_prepass_disabled_skips_sast_engine` | Pre-pass is not invoked when `sast_enabled == false` |
-| `test_security_review_sast_prepass_enabled_merges_signals`     | Pre-pass signals appear in the merged signal list    |
-
-### Validation test
-
-Located in `src/plugins/sast_scan/scoring.rs`:
-
-| Test name                                                  | Coverage                                                  |
-| ---------------------------------------------------------- | --------------------------------------------------------- |
-| `test_score_sast_result_medium_confidence_emits_no_signal` | Medium confidence produces no Positive or Negative signal |
+- `finding.rs`: `test_from_sast_match_maps_location_rule_id_cwe_and_message`,
+  `test_from_sast_match_severity_mapping_error_high_info_low`,
+  `test_sast_finding_signals_use_only_sast_signals_not_severity_heuristic`,
+  `test_sast_finding_with_cwe327_error_emits_absolute_violation`,
+  `test_ai_finding_has_no_sast_origin_and_keeps_severity_signal`
+- `plugin.rs`:
+  `test_security_review_plugin_run_sast_only_mode_reports_sast_finding_without_provider_call`,
+  `test_security_review_plugin_run_sast_finding_appears_alongside_ai_finding`,
+  `test_security_review_plugin_run_batched_session_includes_sast_finding`,
+  `test_security_review_plugin_run_sast_disabled_produces_no_sast_findings`,
+  `test_security_review_plugin_run_sast_absolute_violation_bypasses_confidence_threshold`,
+  `test_security_review_plugin_run_sast_finding_below_severity_threshold_is_dropped`,
+  `test_run_sast_prepass_uses_engine_config_from_ctx_config_sast`,
+  `test_run_sast_prepass_with_error_threshold_filters_warning_matches`
+- `config.rs`: the `sast_severity_threshold` validation tests.
 
 ## Deliverables
 
-| File                                                                                   | Status   |
-| -------------------------------------------------------------------------------------- | -------- |
-| `src/plugins/sast_scan/mod.rs`                                                         | new      |
-| `src/plugins/sast_scan/scoring.rs`                                                     | new      |
-| `src/tools/sast.rs`                                                                    | new      |
-| `src/tools/mod.rs`                                                                     | modified |
-| `src/plugins/security_review/mod.rs`                                                   | modified |
-| `src/config.rs` (`SecurityReviewConfig` new fields)                                    | modified |
-| `docs/reference/confidence_scoring.md` (`sast_scan` signal catalog entry)              | modified |
-| `docs/explanation/phase7_plugin_toolexecutor_security_review_wiring_implementation.md` | new      |
+| File                                                          | Status   |
+| ------------------------------------------------------------- | -------- |
+| `src/plugins/sast_scan/{mod,plugin,config,report,scoring}.rs` | new      |
+| `src/tools/sast_tool.rs`                                      | new      |
+| `src/tools/registry.rs`, `src/plugins/registry.rs`            | modified |
+| `src/plugins/security_review/{plugin,finding}.rs`             | modified |
+| `src/config.rs`                                               | modified |
+| `docs/reference/confidence_scoring.md`                        | modified |

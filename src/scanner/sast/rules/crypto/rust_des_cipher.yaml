@@ -15,6 +15,7 @@ rules:
       confidence: HIGH
       category: security
       license: Apache-2.0
+      source-rule-url: https://github.com/xbcsmith/xzardgz/blob/main/src/scanner/sast/rules/crypto/rust_des_cipher.yaml
       technology:
         - rust
         - des

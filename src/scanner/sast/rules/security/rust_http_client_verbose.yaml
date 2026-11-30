@@ -1,0 +1,27 @@
+rules:
+  - id: rust-http-client-verbose-enabled
+    message: >
+      HTTP client wire-level verbose logging is enabled via
+      connection_verbose(true) or verbose(true) (CWE-489, CWE-532). Verbose
+      transport logging records request and response bytes, including
+      authorization headers and credentials. Remove it before shipping.
+    languages:
+      - rust
+    severity: WARNING
+    metadata:
+      cwe:
+        - CWE-489
+        - CWE-532
+      owasp:
+        - "A09:2021 - Security Logging and Monitoring Failures"
+      confidence: MEDIUM
+      category: security
+      license: Apache-2.0
+      source-rule-url: https://github.com/xbcsmith/xzardgz/blob/main/src/scanner/sast/rules/security/rust_http_client_verbose.yaml
+      technology:
+        - rust
+        - reqwest
+        - curl
+    pattern-either:
+      - pattern: $BUILDER.connection_verbose(true)
+      - pattern: $HANDLE.verbose(true)

@@ -198,7 +198,8 @@ Source: `src/plugins/sast_scan/scoring.rs`
 `review_violations` mode: `false`. An `AbsoluteViolation` always floors the
 static score to `0.0` for this plugin.
 
-**Signals emitted per match (one per `SastMatch`)**
+**Signals emitted per match (at most one per `SastMatch`; see
+`signal_for_match`)**
 
 Signals are evaluated in the order listed. The `AbsoluteViolation` check runs
 first; a match that triggers it does not emit any `Positive` or `Negative`
@@ -221,24 +222,39 @@ and receive only the starting score of `1.0` before blend.
 | `ai_confidence_weight` | `f64`  | `0.5`   |
 | `ai_analysis_enabled`  | `bool` | `false` |
 
+`ai_confidence_weight` keeps the project-wide default of `0.5`; it only matters
+when `ai_analysis_enabled` is `true`.
+
 **Filter logic**
 
-A finding is included in the report when:
+Each match is scored on its own (a one-match `SastScanResult`) and retained
+when:
 
 ```text
 result.has_violations() || result.blended_score >= confidence_threshold
 ```
 
 Findings that triggered an `AbsoluteViolation` satisfy `has_violations()` and
-bypass the threshold check entirely.
+bypass the threshold check entirely. If every match is dropped, the plugin still
+writes a report with zero matches.
 
 **Security review SAST pre-pass**
 
 When `SecurityReviewConfig::sast_enabled` is `true`, the `security_review`
-plugin runs the SAST engine before the AI completion call. SAST signals derived
-from matching rules against the workspace are folded into the signal list
-alongside OSV dependency signals. The same `AbsoluteViolation`, `Positive`, and
-`Negative` rules listed above apply during the pre-pass.
+plugin runs the SAST engine (configured from `ctx.config.sast`) as a synchronous
+pre-pass. Each match becomes a `SecurityReviewFinding` (category `sast`) that
+carries the signal from the shared `signal_for_match` function, so the signal
+table above applies unchanged: `AbsoluteViolation`, `Positive`, or `Negative`
+per match. A SAST finding emits only these signals (the severity `Negative`
+heuristic used for AI findings is skipped), is scored with no AI leg (blended
+equals static), and passes through the same filter as AI findings:
+`has_violations() || blended_score >= confidence_threshold`, then
+`severity_threshold` and `max_findings`. `review_violations` stays `false`.
+Because a Medium or Unknown confidence match emits no signal, it is still
+reported with a static score of `1.0`.
+
+When `sast_enabled` is `true` and `ai_analysis_enabled` is `false`, the AI
+session is skipped and no provider call is made (SAST-only mode).
 
 ## JSON Report Audit Fields
 

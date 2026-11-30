@@ -33,6 +33,8 @@ orchestration layer that calls into `crate::scanner::sast` only.
 ## Execution Flow
 
 1. Extract `path` from the JSON parameter object; return a failure if absent.
+   Return a failure when `path` does not exist or is not a directory (the engine
+   would otherwise report zero findings for a mistyped path).
 2. Extract optional `rulesets`, defaulting to both embedded builtin sets.
 3. Extract optional `format` (`"json"`, `"sarif"`, `"cyclonedx"`).
 4. Extract optional `severity_threshold` (`"info"`, `"warning"`, `"error"`).
@@ -73,15 +75,19 @@ all three registry types include `sast_scan` automatically.
 
 ## Tests
 
-| Test name                                                       | Purpose                                      |
-| --------------------------------------------------------------- | -------------------------------------------- |
-| `test_sast_tool_definition_name_is_sast_scan`                   | Verifies the tool name string.               |
-| `test_sast_tool_definition_parameters_has_path_property`        | Verifies the JSON Schema has a `path` field. |
-| `test_sast_tool_execute_with_valid_empty_path_returns_ok`       | Scans an empty temp directory; expects `Ok`. |
-| `test_sast_tool_execute_with_invalid_path_returns_error`        | Non-existent path; expects failure or `[]`.  |
-| `test_sast_tool_execute_missing_path_param_returns_failure`     | Empty params; expects `error.is_some()`.     |
-| `test_sast_tool_execute_does_not_import_from_clients`           | Documents the clients boundary.              |
-| `test_severity_passes_info_threshold_accepts_all_levels`        | Info threshold lets all severities through.  |
-| `test_severity_passes_warning_threshold_rejects_info`           | Warning threshold rejects info.              |
-| `test_severity_passes_error_threshold_rejects_info_and_warning` | Error threshold rejects info and warning.    |
-| `test_severity_passes_unknown_threshold_defaults_to_warning`    | Unknown threshold behaves like warning.      |
+| Test name                                                                     | Purpose                                                         |
+| ----------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `test_sast_tool_definition_name_is_sast_scan`                                 | Verifies the tool name string.                                  |
+| `test_sast_tool_definition_parameters_has_path_property`                      | Verifies the JSON Schema has a `path` field.                    |
+| `test_sast_tool_execute_with_empty_dir_returns_empty_json_array`              | Empty directory yields `[]` and no error.                       |
+| `test_sast_tool_execute_with_fixture_finding_returns_json_with_rule_id`       | Fixture with `md5::compute` yields JSON containing the rule id. |
+| `test_sast_tool_execute_with_sarif_format_returns_valid_sarif_with_finding`   | SARIF 2.1.0 output with a result and the rule id.               |
+| `test_sast_tool_execute_with_cyclonedx_format_returns_valid_bom`              | CycloneDX output with `bomFormat` and the rule id.              |
+| `test_sast_tool_execute_with_error_severity_threshold_drops_warning_findings` | `error` threshold filters the WARNING-level match.              |
+| `test_sast_tool_execute_with_nonexistent_path_returns_failure`                | Nonexistent path yields `error.is_some()`.                      |
+| `test_sast_tool_execute_with_file_path_returns_failure`                       | A file path (not a directory) yields `error.is_some()`.         |
+| `test_sast_tool_execute_missing_path_param_returns_failure`                   | Empty params; expects `error.is_some()`.                        |
+| `test_severity_passes_*` (4 tests)                                            | Threshold comparison, including unknown threshold fallback.     |
+
+The clients boundary (`sast_tool.rs` must not import `crate::clients`) is
+enforced by `tests/sast_boundary.rs`, not by a unit test in this file.

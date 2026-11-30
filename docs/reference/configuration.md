@@ -147,6 +147,83 @@ Common fields:
 - `include_sarif`
 - `report_formats`
 
+SAST pre-pass fields. When `sast_enabled` is `true`, the plugin runs the SAST
+engine (configured by the top-level `sast` section) over the workspace before
+the AI completion call and folds each match into the plugin's findings and
+scoring signals.
+
+| Key                       | Type   | Default                              | Description                                                                                          |
+| ------------------------- | ------ | ------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `sast_enabled`            | bool   | `false`                              | Run the deterministic SAST pre-pass.                                                                 |
+| `sast_rulesets`           | list   | `[builtin:crypto, builtin:security]` | Ruleset ids or directories to load for the pre-pass.                                                 |
+| `sast_severity_threshold` | string | `warning`                            | Minimum severity kept: `info`, `warning`, or `error` (case-insensitive). Validated only when enabled |
+
+### `sast`
+
+Engine-wide settings for the SAST scanner, shared by `xzardgz sast scan`, the
+`sast_scan` plugin, the `security_review` pre-pass, and the agent tool. The
+engine is offline and never fetches rulesets.
+
+| Key                    | Type    | Default           | Description                                                                          |
+| ---------------------- | ------- | ----------------- | ------------------------------------------------------------------------------------ |
+| `max_file_bytes`       | integer | `5242880` (5 MiB) | Files larger than this are skipped. Also bounds the size of rule files.              |
+| `rule_timeout_ms`      | integer | `5000`            | Per-rule, per-file evaluation timeout. A timeout records a truncation, not an error. |
+| `max_matches_per_file` | integer | `100`             | Cap on matches one rule may produce in one file. Hitting the cap records truncation. |
+| `jobs`                 | integer | `0`               | Worker threads. `0` means the available parallelism. `sast scan --jobs` overrides it |
+| `ruleset_sources_file` | path    | unset             | Sources manifest read by the `ruleset` subcommands. Unset uses the platform default  |
+
+When `ruleset_sources_file` is unset, `xzardgz ruleset` looks for
+`xzardgz/sources.yaml` in the platform configuration directory (`~/.config` on
+Linux, `~/Library/Application Support` on macOS) if it exists.
+
+### `sast_scan`
+
+Configures the `sast_scan` workflow plugin and supplies the default rulesets and
+finding cap for `xzardgz sast scan`.
+
+| Key                    | Type    | Default                              | Description                                                                                                    |
+| ---------------------- | ------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `enabled`              | bool    | `true`                               | When `false`, the plugin run is skipped.                                                                       |
+| `rulesets`             | list    | `[builtin:crypto, builtin:security]` | Ruleset ids or directories. Used by `sast scan` when no `--ruleset` flag is given.                             |
+| `severity_threshold`   | string  | `warning`                            | Minimum severity for the plugin: `info`, `warning`, or `error`. An unrecognized value is treated as `warning`. |
+| `max_findings`         | integer | `500`                                | Maximum findings reported by `sast scan` and the plugin.                                                       |
+| `report_formats`       | list    | `[json]`                             | Extra files written by the plugin: `json`, `sarif`, `cyclonedx`. The Markdown report is always written.        |
+| `ai_confidence_weight` | float   | `0.5`                                | Weight of the AI leg when blending scores. Consistent with the other plugins.                                  |
+| `ai_analysis_enabled`  | bool    | `false`                              | Enable the AI confidence leg. The engine is deterministic, so it is opt-in.                                    |
+| `confidence_threshold` | float   | `0.5`                                | Findings with a blended score below this are dropped unless they carry an absolute violation.                  |
+
+With `ai_analysis_enabled: false` the blended score equals the static score
+regardless of `ai_confidence_weight`.
+
+Example:
+
+```yaml
+sast:
+  max_file_bytes: 5242880
+  rule_timeout_ms: 5000
+  max_matches_per_file: 100
+  jobs: 0
+  ruleset_sources_file: ".xzardgz/sources.yaml"
+
+sast_scan:
+  enabled: true
+  rulesets:
+    - builtin:crypto
+    - builtin:security
+    - ./rules/internal
+  severity_threshold: warning
+  max_findings: 500
+  report_formats:
+    - json
+    - sarif
+
+security_review:
+  sast_enabled: true
+  sast_rulesets:
+    - builtin:crypto
+  sast_severity_threshold: warning
+```
+
 ### `governance`
 
 Controls repository policy checks.
@@ -300,6 +377,27 @@ Common environment variables:
 - `XZARDGZ_WORKSPACE`: Workspace root override.
 - `RUST_LOG`: Logging level, such as `info` or `debug`.
 
+SAST environment variables are applied after the configuration file is parsed. A
+value that cannot be parsed logs a warning and the current value is kept. Zero
+is rejected for every numeric limit except `jobs`.
+
+| Variable                               | Overrides                      | Notes                                                                                 |
+| -------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------- |
+| `XZARDGZ_SAST_MAX_FILE_BYTES`          | `sast.max_file_bytes`          | Positive integer.                                                                     |
+| `XZARDGZ_SAST_RULE_TIMEOUT_MS`         | `sast.rule_timeout_ms`         | Positive integer.                                                                     |
+| `XZARDGZ_SAST_MAX_MATCHES_PER_FILE`    | `sast.max_matches_per_file`    | Positive integer.                                                                     |
+| `XZARDGZ_SAST_JOBS`                    | `sast.jobs`                    | Integer; `0` means automatic.                                                         |
+| `XZARDGZ_SAST_RULESET_SOURCES_FILE`    | `sast.ruleset_sources_file`    | Non-empty path.                                                                       |
+| `XZARDGZ_SAST_SCAN_ENABLED`            | `sast_scan.enabled`            | `true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off`.                                      |
+| `XZARDGZ_SAST_SCAN_RULESETS`           | `sast_scan.rulesets`           | Comma-separated list; an empty list is ignored.                                       |
+| `XZARDGZ_SAST_SCAN_SEVERITY_THRESHOLD` | `sast_scan.severity_threshold` | `info`/`low`, `warning`/`medium`, `error`/`high`/`critical`; stored as the base name. |
+| `XZARDGZ_SAST_SCAN_MAX_FINDINGS`       | `sast_scan.max_findings`       | Positive integer.                                                                     |
+| `XZARDGZ_SAST_RULESET_PATHS`           | (ruleset search path level 2)  | Path-list of directories (`:` on Unix), read by the resolver, not the config loader.  |
+
+There are no environment overrides for `ai_confidence_weight`,
+`ai_analysis_enabled`, `confidence_threshold`, `report_formats`, or the
+`security_review.sast_*` keys.
+
 ## Validation Rules
 
 - Configuration files must use the `.yaml` extension.
@@ -308,5 +406,14 @@ Common environment variables:
 - Insecure endpoints require explicit opt-in.
 - Empty watcher matcher configuration rejects all messages.
 - MCP tools must be explicitly allowed before plugin use.
+- SAST numeric limits set through environment variables must be greater than
+  zero (`jobs` may be zero). Values in the YAML file are not range-checked.
+- `security_review.sast_severity_threshold` must be `info`, `warning`, or
+  `error` when `sast_enabled` is `true`; otherwise the plugin reports a
+  configuration error.
+- `sast_scan.severity_threshold` is not validated at load time; an unrecognized
+  value behaves as `warning`.
+- A missing or unusable SAST ruleset never fails a run; resolution warns and
+  falls back to the builtin rulesets.
 - Provider secrets must be referenced indirectly and must not be written to
   reports or transcripts.

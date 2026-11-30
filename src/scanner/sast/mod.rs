@@ -32,8 +32,9 @@ pub mod target;
 // ---------------------------------------------------------------------------
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -50,7 +51,7 @@ use crate::scanner::sast::fingerprint::compute_fingerprint;
 use crate::scanner::sast::match_model::{MatchSnippet, MetavarBinding, Position};
 use crate::scanner::sast::rule::ir::RuleIr;
 use crate::scanner::sast::rule::metadata::Confidence;
-use crate::scanner::sast::target::discover::{DiscoveryConfig, discover_files};
+use crate::scanner::sast::target::discover::{DiscoveryConfig, discover_files_detailed};
 use crate::scanner::sast::target::prefilter::Prefilter;
 
 // ---------------------------------------------------------------------------
@@ -76,6 +77,10 @@ pub struct SastScanReport {
     /// Number of files that passed the prefilter and were fully scanned.
     pub scanned_file_count: usize,
     /// Number of files skipped (prefiltered, too large, binary, or unreadable).
+    ///
+    /// Includes binary and oversized files rejected during discovery. Files
+    /// whose evaluation panicked are counted separately and are not included
+    /// here (see [`SastScanDetail::panic_count`]).
     pub skipped_file_count: usize,
     /// Number of files where AST parsing produced errors (still scanned, but results may be incomplete).
     pub parse_error_count: usize,
@@ -83,6 +88,53 @@ pub struct SastScanReport {
     pub truncated_rule_file_pairs: usize,
     /// Total wall-clock time for the scan in milliseconds.
     pub duration_ms: u64,
+}
+
+/// Category of a per-target scan error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanErrorKind {
+    /// Rule evaluation panicked for the target; the panic was contained.
+    Panic,
+    /// The target could not be read or validated.
+    Read,
+    /// The directory walk reported an error for an entry.
+    Walk,
+}
+
+/// A per-target error record.
+///
+/// One bad target never aborts a scan; it is recorded here and the remaining
+/// targets are still scanned.
+#[derive(Debug, Clone)]
+pub struct ScanError {
+    /// The target the error relates to, when known.
+    pub path: Option<PathBuf>,
+    /// Error category.
+    pub kind: ScanErrorKind,
+    /// Human-readable description (for panics, the panic message).
+    pub message: String,
+}
+
+/// A [`SastScanReport`] together with scan diagnostics.
+///
+/// Returned by [`SastEngine::scan_detailed`] and
+/// [`SastEngine::scan_files_detailed`]. The plain `scan` and `scan_files`
+/// methods return only the `report`.
+#[derive(Debug)]
+pub struct SastScanDetail {
+    /// The standard scan report.
+    pub report: SastScanReport,
+    /// Per-target error records (panics, unreadable files, walk errors),
+    /// ordered deterministically.
+    pub errors: Vec<ScanError>,
+    /// Number of files whose rule evaluation panicked. These files are
+    /// counted neither as scanned nor as skipped.
+    pub panic_count: usize,
+    /// Number of files rejected by the prefilter (a subset of
+    /// `report.skipped_file_count`). Prefiltered files are never parsed.
+    pub prefiltered_file_count: usize,
+    /// Number of AST parses performed by the scan.
+    pub parse_count: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -112,6 +164,34 @@ pub struct SastEngine {
     config: SastEngineConfig,
     rules: Vec<RuleIr>,
     discovery: DiscoveryConfig,
+    prefilter_enabled: bool,
+    /// Test hook: a file name whose rule evaluation panics on purpose.
+    #[cfg(test)]
+    fault_file: Option<String>,
+}
+
+/// Resolve the effective worker thread count.
+///
+/// `0` means "use [`std::thread::available_parallelism`]", falling back to a
+/// single thread when the parallelism cannot be determined. Any other value
+/// is returned unchanged.
+///
+/// # Examples
+///
+/// ```
+/// use xzardgz::scanner::sast::resolve_jobs;
+///
+/// assert_eq!(resolve_jobs(3), 3);
+/// assert!(resolve_jobs(0) >= 1);
+/// ```
+pub fn resolve_jobs(jobs: usize) -> usize {
+    if jobs == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        jobs
+    }
 }
 
 impl SastEngine {
@@ -144,6 +224,9 @@ impl SastEngine {
             config,
             rules: Vec::new(),
             discovery: DiscoveryConfig::default(),
+            prefilter_enabled: true,
+            #[cfg(test)]
+            fault_file: None,
         })
     }
 
@@ -207,10 +290,40 @@ impl SastEngine {
         self
     }
 
+    /// Enable or disable the content prefilter (enabled by default).
+    ///
+    /// With the prefilter disabled every discovered text file is passed to
+    /// the rule engine. Results must be identical either way; the toggle
+    /// exists so the prefilter's soundness can be verified differentially.
+    ///
+    /// # Arguments
+    ///
+    /// * `enabled` - `false` to analyse every file.
+    ///
+    /// # Returns
+    ///
+    /// `&mut Self` for method chaining.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xzardgz::scanner::sast::SastEngine;
+    /// use xzardgz::scanner::sast::config::SastEngineConfig;
+    ///
+    /// let mut engine = SastEngine::new(SastEngineConfig::new()).unwrap();
+    /// engine.with_prefilter(false);
+    /// ```
+    pub fn with_prefilter(&mut self, enabled: bool) -> &mut Self {
+        self.prefilter_enabled = enabled;
+        self
+    }
+
     /// Scan the directory tree at `root` and return a report.
     ///
-    /// This method drives its own file walk (via [`discover_files`]), applies
-    /// the prefilter, then evaluates all loaded rules in parallel using Rayon.
+    /// This method drives its own file walk (via
+    /// [`discover_files_detailed`]), applies the prefilter, then evaluates
+    /// all loaded rules in parallel using Rayon. Use
+    /// [`SastEngine::scan_detailed`] to also obtain per-target error records.
     ///
     /// # Arguments
     ///
@@ -222,16 +335,184 @@ impl SastEngine {
     ///
     /// # Errors
     ///
-    /// Returns [`SastError`] if file discovery fails with an I/O error or an
-    /// invalid glob pattern, or if the Rayon thread pool cannot be created.
+    /// Returns [`SastError`] if `root` does not exist, a discovery glob is
+    /// invalid, or the Rayon thread pool cannot be created.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xzardgz::scanner::sast::SastEngine;
+    /// use xzardgz::scanner::sast::config::SastEngineConfig;
+    ///
+    /// let tmp = tempfile::TempDir::new().unwrap();
+    /// std::fs::write(tmp.path().join("a.rs"), "fn main() {}").unwrap();
+    /// let engine = SastEngine::new(SastEngineConfig::new()).unwrap();
+    /// let report = engine.scan(tmp.path()).unwrap();
+    /// assert!(report.matches.is_empty());
+    /// ```
     pub fn scan(&self, root: &Path) -> Result<SastScanReport, SastError> {
+        self.scan_detailed(root).map(|d| d.report)
+    }
+
+    /// Scan `root` like [`SastEngine::scan`] and return diagnostics as well.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - Root directory to walk recursively.
+    ///
+    /// # Returns
+    ///
+    /// A [`SastScanDetail`] with the report, per-target error records, panic
+    /// count, prefiltered-file count and AST parse count.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`SastEngine::scan`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xzardgz::scanner::sast::SastEngine;
+    /// use xzardgz::scanner::sast::config::SastEngineConfig;
+    ///
+    /// let tmp = tempfile::TempDir::new().unwrap();
+    /// let engine = SastEngine::new(SastEngineConfig::new()).unwrap();
+    /// let detail = engine.scan_detailed(tmp.path()).unwrap();
+    /// assert!(detail.errors.is_empty());
+    /// assert_eq!(detail.parse_count, 0);
+    /// ```
+    pub fn scan_detailed(&self, root: &Path) -> Result<SastScanDetail, SastError> {
         let scan_start = Instant::now();
+        let discovered =
+            discover_files_detailed(root, &self.discovery, self.config.max_file_bytes)?;
+        let pre_errors: Vec<ScanError> = discovered
+            .walk_errors
+            .iter()
+            .map(|msg| ScanError {
+                path: None,
+                kind: ScanErrorKind::Walk,
+                message: msg.clone(),
+            })
+            .collect();
+        let discovery_skips = discovered.skipped_binary + discovered.skipped_too_large;
+        self.run_scan(
+            root,
+            discovered.paths,
+            discovery_skips,
+            pre_errors,
+            scan_start,
+        )
+    }
 
-        // --- Step 1: build prefilter ---
-        let prefilter = Arc::new(Prefilter::from_rules(&self.rules));
+    /// Scan an explicit list of files instead of walking a directory.
+    ///
+    /// Intended for callers (such as plugins) that already hold a filtered
+    /// file list and want to skip the walk. No glob or gitignore filtering is
+    /// applied; the engine's own binary/size checks and prefilter still run.
+    ///
+    /// Relative entries are resolved against `root`. Every entry must lie
+    /// inside `root`: entries containing `..` components, absolute entries
+    /// outside `root`, and entries that resolve outside `root` through
+    /// symlinks are rejected. Duplicates are removed and the list is sorted,
+    /// so the result is independent of input order.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - Scan root; match paths are reported relative to it.
+    /// * `files` - Files to scan.
+    ///
+    /// # Returns
+    ///
+    /// A [`SastScanReport`] for the listed files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SastError::FileRead`] if `root` cannot be resolved or any
+    /// entry lies outside `root`. A listed file that does not exist or is not
+    /// a regular file does not fail the scan; it is skipped and recorded (see
+    /// [`SastEngine::scan_files_detailed`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::PathBuf;
+    /// use xzardgz::scanner::sast::SastEngine;
+    /// use xzardgz::scanner::sast::config::SastEngineConfig;
+    ///
+    /// let tmp = tempfile::TempDir::new().unwrap();
+    /// std::fs::write(tmp.path().join("a.rs"), "fn main() {}").unwrap();
+    /// let engine = SastEngine::new(SastEngineConfig::new()).unwrap();
+    ///
+    /// let ok = engine.scan_files(tmp.path(), &[PathBuf::from("a.rs")]);
+    /// assert!(ok.is_ok());
+    ///
+    /// let outside = engine.scan_files(tmp.path(), &[PathBuf::from("../escape.rs")]);
+    /// assert!(outside.is_err());
+    /// ```
+    pub fn scan_files(&self, root: &Path, files: &[PathBuf]) -> Result<SastScanReport, SastError> {
+        self.scan_files_detailed(root, files).map(|d| d.report)
+    }
 
-        // --- Step 2: pre-process rules ---
-        // Separate AST rules from regex-mode rules.
+    /// Scan an explicit file list like [`SastEngine::scan_files`] and return
+    /// diagnostics as well.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - Scan root; match paths are reported relative to it.
+    /// * `files` - Files to scan.
+    ///
+    /// # Returns
+    ///
+    /// A [`SastScanDetail`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`SastEngine::scan_files`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::PathBuf;
+    /// use xzardgz::scanner::sast::SastEngine;
+    /// use xzardgz::scanner::sast::config::SastEngineConfig;
+    ///
+    /// let tmp = tempfile::TempDir::new().unwrap();
+    /// let engine = SastEngine::new(SastEngineConfig::new()).unwrap();
+    /// let detail = engine
+    ///     .scan_files_detailed(tmp.path(), &[PathBuf::from("missing.rs")])
+    ///     .unwrap();
+    /// assert_eq!(detail.errors.len(), 1);
+    /// ```
+    pub fn scan_files_detailed(
+        &self,
+        root: &Path,
+        files: &[PathBuf],
+    ) -> Result<SastScanDetail, SastError> {
+        let scan_start = Instant::now();
+        let (paths, pre_errors) = validate_scan_files(root, files)?;
+        self.run_scan(root, paths, 0, pre_errors, scan_start)
+    }
+
+    /// Test hook: make rule evaluation panic for files with this name.
+    #[cfg(test)]
+    pub(crate) fn inject_fault_on_file(&mut self, file_name: &str) {
+        self.fault_file = Some(file_name.to_string());
+    }
+
+    /// Shared scan pipeline over an already-selected list of paths.
+    ///
+    /// `discovery_skips` is the number of files rejected during discovery
+    /// (binary or too large) and `pre_errors` are errors recorded before the
+    /// parallel phase (walk errors, invalid listed files).
+    fn run_scan(
+        &self,
+        root: &Path,
+        paths: Vec<PathBuf>,
+        discovery_skips: usize,
+        pre_errors: Vec<ScanError>,
+        scan_start: Instant,
+    ) -> Result<SastScanDetail, SastError> {
+        // --- Step 1: pre-process rules ---
         // Regex rules are pre-compiled into RegexModeScanner instances; any that
         // fail to compile are recorded as skipped and excluded from the scan.
         let mut skipped_rules: Vec<SkippedRule> = Vec::new();
@@ -247,77 +528,113 @@ impl SastEngine {
                         reason: e.to_string(),
                     }),
                 }
-            } else {
+            } else if rule.applies_to_rust() {
                 ast_rules.push(rule.clone());
             }
         }
 
-        let ast_rules = Arc::new(ast_rules);
-        let regex_scanners = Arc::new(regex_scanners);
-        let compiler = Arc::new(PatternCompiler::new());
-        let config = Arc::new(self.config.clone());
+        // --- Step 2: build the prefilter over the rules that will really run,
+        // so skipped rules cannot influence which files are analysed.
+        let prefilter = if self.prefilter_enabled {
+            let effective: Vec<RuleIr> = ast_rules
+                .iter()
+                .cloned()
+                .chain(regex_scanners.iter().map(|(r, _)| r.clone()))
+                .collect();
+            Prefilter::from_rules(&effective)
+        } else {
+            Prefilter::pass_all()
+        };
 
-        // --- Step 3: discover files ---
-        let paths = discover_files(root, &self.discovery, self.config.max_file_bytes)?;
+        let ctx = ScanContext {
+            root,
+            ast_rules: &ast_rules,
+            regex_scanners: &regex_scanners,
+            prefilter: &prefilter,
+            config: &self.config,
+            compiler: PatternCompiler::new(),
+            parse_counter: AtomicUsize::new(0),
+            #[cfg(test)]
+            fault_file: self.fault_file.clone(),
+        };
 
-        // --- Step 4: parallel scan ---
+        // --- Step 3: parallel scan ---
         let thread_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(self.config.jobs)
+            .num_threads(resolve_jobs(self.config.jobs))
             .build()
             .map_err(|e| SastError::Internal(format!("failed to build thread pool: {e}")))?;
 
-        // Wrap root in Arc<PathBuf> so it can be safely shared across threads.
-        let scan_root = Arc::new(root.to_path_buf());
-
-        let raw_results: Vec<FileResult> = thread_pool.install(|| {
+        let raw_results: Vec<(PathBuf, FileOutcome)> = thread_pool.install(|| {
             paths
                 .par_iter()
                 .map(|path| {
                     // Panic isolation: one bad file cannot lose results from others.
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        process_file(
-                            path,
-                            &scan_root,
-                            &ast_rules,
-                            &regex_scanners,
-                            &prefilter,
-                            &config,
-                            &compiler,
-                        )
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        process_file(path, &ctx)
                     }))
-                    .unwrap_or_else(|_| FileResult {
-                        path: path.clone(),
-                        matches: Vec::new(),
-                        skipped: false,
-                        parse_error: true,
-                        truncated_count: 0,
-                        error: Some(format!("panic during evaluation of {}", path.display())),
-                    })
+                    .unwrap_or_else(|payload| FileOutcome::Panicked(panic_message(&*payload)));
+                    (path.clone(), outcome)
                 })
                 .collect()
         });
 
-        // --- Step 5: aggregate ---
+        // --- Step 4: aggregate (results are in path order, so deterministic) ---
         let mut all_matches: Vec<match_model::SastMatch> = Vec::new();
+        let mut errors = pre_errors;
         let mut scanned_file_count = 0usize;
-        let mut skipped_file_count = 0usize;
+        let mut skipped_file_count = discovery_skips;
         let mut parse_error_count = 0usize;
         let mut truncated_rule_file_pairs = 0usize;
+        let mut panic_count = 0usize;
+        let mut prefiltered_file_count = 0usize;
 
-        for result in raw_results {
-            if result.skipped {
-                skipped_file_count += 1;
-            } else {
-                scanned_file_count += 1;
-                if result.parse_error {
-                    parse_error_count += 1;
+        // Listed files that failed validation were already recorded as errors
+        // and count as skipped.
+        skipped_file_count += errors
+            .iter()
+            .filter(|e| e.kind == ScanErrorKind::Read)
+            .count();
+
+        for (path, outcome) in raw_results {
+            match outcome {
+                FileOutcome::Scanned {
+                    matches,
+                    parse_error,
+                    truncated_count,
+                } => {
+                    scanned_file_count += 1;
+                    if parse_error {
+                        parse_error_count += 1;
+                    }
+                    truncated_rule_file_pairs += truncated_count;
+                    all_matches.extend(matches);
                 }
-                truncated_rule_file_pairs += result.truncated_count;
-                all_matches.extend(result.matches);
+                FileOutcome::Prefiltered => {
+                    skipped_file_count += 1;
+                    prefiltered_file_count += 1;
+                }
+                FileOutcome::Skipped => skipped_file_count += 1,
+                FileOutcome::Unreadable(message) => {
+                    skipped_file_count += 1;
+                    errors.push(ScanError {
+                        path: Some(path),
+                        kind: ScanErrorKind::Read,
+                        message,
+                    });
+                }
+                FileOutcome::Panicked(message) => {
+                    panic_count += 1;
+                    errors.push(ScanError {
+                        path: Some(path),
+                        kind: ScanErrorKind::Panic,
+                        message,
+                    });
+                }
             }
         }
 
-        // Sort for determinism: (path, start, end, rule_id)
+        // Sort for determinism: (path, start, end, rule_id). The sort is
+        // stable, so equal keys keep their per-file evaluation order.
         all_matches.sort_by(|a, b| {
             a.path
                 .cmp(&b.path)
@@ -328,14 +645,20 @@ impl SastEngine {
 
         let duration_ms = scan_start.elapsed().as_millis() as u64;
 
-        Ok(SastScanReport {
-            matches: all_matches,
-            skipped_rules,
-            scanned_file_count,
-            skipped_file_count,
-            parse_error_count,
-            truncated_rule_file_pairs,
-            duration_ms,
+        Ok(SastScanDetail {
+            report: SastScanReport {
+                matches: all_matches,
+                skipped_rules,
+                scanned_file_count,
+                skipped_file_count,
+                parse_error_count,
+                truncated_rule_file_pairs,
+                duration_ms,
+            },
+            errors,
+            panic_count,
+            prefiltered_file_count,
+            parse_count: ctx.parse_counter.load(Ordering::Relaxed),
         })
     }
 }
@@ -344,72 +667,169 @@ impl SastEngine {
 // Private helpers
 // ---------------------------------------------------------------------------
 
-/// Per-file processing result (private).
-#[allow(dead_code)]
-struct FileResult {
-    path: PathBuf,
-    matches: Vec<match_model::SastMatch>,
-    /// True if the file was skipped (prefiltered, binary, too large, unreadable).
-    skipped: bool,
-    /// True if AST parsing encountered errors for this file.
-    parse_error: bool,
-    /// Number of rules whose match output was truncated.
-    truncated_count: usize,
-    /// Optional error message (for logging / panic recovery).
-    error: Option<String>,
+/// Validate and normalise an explicit file list for [`SastEngine::scan_files`].
+///
+/// Returns the sorted, de-duplicated paths (under `root`) to scan and the
+/// per-file error records for entries that do not exist or are not regular
+/// files. Entries outside `root` fail the whole call.
+fn validate_scan_files(
+    root: &Path,
+    files: &[PathBuf],
+) -> Result<(Vec<PathBuf>, Vec<ScanError>), SastError> {
+    let canonical_root = root.canonicalize().map_err(|e| SastError::FileRead {
+        path: root.to_string_lossy().into_owned(),
+        cause: format!("cannot resolve scan root: {e}"),
+    })?;
+
+    let outside = |file: &Path| SastError::FileRead {
+        path: file.to_string_lossy().into_owned(),
+        cause: format!("path is outside scan root '{}'", root.display()),
+    };
+
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(files.len());
+    let mut errors: Vec<ScanError> = Vec::new();
+
+    for file in files {
+        if file.components().any(|c| c == Component::ParentDir) {
+            return Err(outside(file));
+        }
+        let candidate = if file.is_absolute() {
+            file.clone()
+        } else {
+            root.join(file)
+        };
+        if !candidate.starts_with(root) {
+            return Err(outside(file));
+        }
+        match candidate.canonicalize() {
+            Ok(real) => {
+                if !real.starts_with(&canonical_root) {
+                    return Err(outside(file));
+                }
+                if !real.is_file() {
+                    errors.push(ScanError {
+                        path: Some(candidate),
+                        kind: ScanErrorKind::Read,
+                        message: "not a regular file".to_string(),
+                    });
+                    continue;
+                }
+                paths.push(candidate);
+            }
+            Err(e) => errors.push(ScanError {
+                path: Some(candidate),
+                kind: ScanErrorKind::Read,
+                message: format!("cannot resolve file: {e}"),
+            }),
+        }
+    }
+
+    paths.sort();
+    paths.dedup();
+    Ok((paths, errors))
+}
+
+/// Extract a readable message from a panic payload.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "panic with non-string payload".to_string()
+    }
+}
+
+/// Immutable state shared by every per-file worker.
+struct ScanContext<'a> {
+    root: &'a Path,
+    ast_rules: &'a [RuleIr],
+    regex_scanners: &'a [(RuleIr, RegexModeScanner)],
+    prefilter: &'a Prefilter,
+    config: &'a SastEngineConfig,
+    compiler: PatternCompiler,
+    /// Number of AST parses performed (exposed for prefilter assertions).
+    parse_counter: AtomicUsize,
+    #[cfg(test)]
+    fault_file: Option<String>,
+}
+
+/// Outcome of processing one file (private).
+enum FileOutcome {
+    /// The file passed all filters and was evaluated.
+    Scanned {
+        matches: Vec<match_model::SastMatch>,
+        /// True if rule evaluation reported an error for this file.
+        parse_error: bool,
+        /// Number of rules whose match output was truncated.
+        truncated_count: usize,
+    },
+    /// Rejected by the prefilter; never parsed.
+    Prefiltered,
+    /// Skipped because the file is binary or too large.
+    Skipped,
+    /// The file could not be read.
+    Unreadable(String),
+    /// Rule evaluation panicked (constructed by the caller on unwind).
+    Panicked(String),
 }
 
 /// Process a single file against all loaded rules.
 ///
-/// Returns a [`FileResult`] describing the outcome. Never panics; callers
-/// should additionally wrap this with `std::panic::catch_unwind` for full
-/// isolation.
-///
-/// `root` is the scan root used to compute a repo-relative path for each
-/// match.  No absolute path appears in the returned [`SastMatch`] items or
-/// their fingerprints.
-fn process_file(
-    path: &Path,
-    root: &Path,
-    ast_rules: &[RuleIr],
-    regex_scanners: &[(RuleIr, RegexModeScanner)],
-    prefilter: &Prefilter,
-    config: &SastEngineConfig,
-    compiler: &PatternCompiler,
-) -> FileResult {
+/// The file size is checked from metadata before any content is read, and the
+/// read itself is bounded so a file that grows after the check cannot exhaust
+/// memory. `ctx.root` is used to compute a repo-relative path for each match;
+/// no absolute path appears in the returned matches or their fingerprints.
+fn process_file(path: &Path, ctx: &ScanContext<'_>) -> FileOutcome {
+    let config = ctx.config;
+    let root = ctx.root;
+    let compiler = &ctx.compiler;
+
     // Compute the repo-relative path once; used for both SastMatch.path and fingerprints.
     let rel_path: PathBuf = path
         .strip_prefix(root)
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|_| path.to_path_buf());
-    // 1. Read file bytes.
-    let content = match std::fs::read(path) {
-        Ok(c) => c,
-        Err(_) => {
-            return FileResult {
-                path: path.to_path_buf(),
-                matches: Vec::new(),
-                skipped: true,
-                parse_error: false,
-                truncated_count: 0,
-                error: Some(format!("failed to read {}", path.display())),
-            };
-        }
-    };
 
-    // 2. Check file size (defend against TOCTOU).
+    // 1. Check the size via metadata BEFORE reading.
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return FileOutcome::Unreadable(format!("failed to open: {e}")),
+    };
+    match file.metadata() {
+        Ok(meta) if meta.len() > config.max_file_bytes => return FileOutcome::Skipped,
+        Ok(_) => {}
+        Err(e) => return FileOutcome::Unreadable(format!("failed to stat: {e}")),
+    }
+
+    // 2. Bounded read (defends against growth after the metadata check).
+    let mut content: Vec<u8> = Vec::new();
+    if let Err(e) = file
+        .take(config.max_file_bytes.saturating_add(1))
+        .read_to_end(&mut content)
+    {
+        return FileOutcome::Unreadable(format!("failed to read: {e}"));
+    }
     if content.len() as u64 > config.max_file_bytes {
-        return skipped_result(path);
+        return FileOutcome::Skipped;
     }
 
     // 3. Check binary (null bytes in first 8 KiB).
     if content[..8192.min(content.len())].contains(&0u8) {
-        return skipped_result(path);
+        return FileOutcome::Skipped;
     }
 
     // 4. Prefilter: skip files with no chance of matching any rule.
-    if !prefilter.file_may_match(&content) {
-        return skipped_result(path);
+    if !ctx.prefilter.file_may_match(&content) {
+        return FileOutcome::Prefiltered;
+    }
+
+    // Test hook: simulate a rule-evaluation panic for one file.
+    #[cfg(test)]
+    if let Some(name) = &ctx.fault_file
+        && path.file_name().is_some_and(|n| n == name.as_str())
+    {
+        panic!("injected rule evaluation fault for {name}");
     }
 
     // Decode content once; shared by AST and regex paths.
@@ -424,9 +844,10 @@ fn process_file(
     let mut fp_counters: BTreeMap<String, usize> = BTreeMap::new();
 
     // 5. AST rules (Rust files only).
-    if lang == Language::Rust && !ast_rules.is_empty() {
+    if lang == Language::Rust && !ctx.ast_rules.is_empty() {
         use ast_grep_core::tree_sitter::LanguageExt;
         use ast_grep_language::SupportLang;
+        ctx.parse_counter.fetch_add(1, Ordering::Relaxed);
         let ast_root = SupportLang::Rust.ast_grep(src);
         let density = ErrorNodeDensity::from_root(&ast_root);
         let cached = CachedRoot {
@@ -434,10 +855,7 @@ fn process_file(
             density,
         };
 
-        for rule in ast_rules {
-            if !rule.applies_to_rust() {
-                continue;
-            }
+        for rule in ctx.ast_rules {
             match scan_rule(rule, &cached, compiler, config) {
                 Ok((ranges, trunc)) => {
                     if trunc.is_some() {
@@ -494,7 +912,7 @@ fn process_file(
     }
 
     // 6. Regex/generic rules (all files).
-    for (rule, scanner) in regex_scanners {
+    for (rule, scanner) in ctx.regex_scanners {
         match scanner.scan_bytes(&content, config.max_matches_per_file) {
             Ok(regex_matches) => {
                 for m in regex_matches {
@@ -546,25 +964,10 @@ fn process_file(
         }
     }
 
-    FileResult {
-        path: path.to_path_buf(),
+    FileOutcome::Scanned {
         matches,
-        skipped: false,
         parse_error,
         truncated_count,
-        error: None,
-    }
-}
-
-/// Construct a skipped [`FileResult`] for a given path.
-fn skipped_result(path: &Path) -> FileResult {
-    FileResult {
-        path: path.to_path_buf(),
-        matches: Vec::new(),
-        skipped: true,
-        parse_error: false,
-        truncated_count: 0,
-        error: None,
     }
 }
 
@@ -857,217 +1260,494 @@ mod tests {
     // Phase 4: SastEngine facade tests
     // -----------------------------------------------------------------------
 
-    /// Prefilter soundness: scanning with and without prefiltering must produce
-    /// identical match sets over the fixture corpus.
-    ///
-    /// The "without prefilter" condition is achieved by adding a bare `$X` rule
-    /// alongside the md5 rule. A bare `$X` pattern contributes no extractable
-    /// literal, so `Prefilter::always_analyze` is set to `true` and every file
-    /// is passed through to the formula engine. The md5 rule matches must be
-    /// identical in both configurations.
-    #[test]
-    fn test_sast_engine_prefilter_soundness_differential() {
-        use tempfile::TempDir;
+    use std::path::PathBuf;
 
-        let dir = TempDir::new().expect("tempdir must be created");
+    use crate::scanner::sast::config::SastEngineConfig;
+    use crate::scanner::sast::error::SastError;
+    use crate::scanner::sast::rule::ir::{Formula, Leaf, RuleIr};
+    use crate::scanner::sast::rule::metadata::Severity;
+    use crate::scanner::sast::{SastEngine, SastScanDetail, ScanErrorKind, resolve_jobs};
 
-        // Write fixture files to disk.
-        let pos_path = dir.path().join("md5_positive.rs");
-        let neg_path = dir.path().join("md5_negative.rs");
-        std::fs::write(&pos_path, super::fixtures::MD5_POSITIVE).unwrap();
-        std::fs::write(&neg_path, super::fixtures::MD5_NEGATIVE).unwrap();
-
-        // Compile the md5 rule.
-        let md5_rule = match parse_and_compile(BUNDLED_RULES[1].1)
-            .unwrap()
-            .remove(0)
-            .unwrap()
-        {
-            CompileOutcome::Compiled(ir) => ir,
-            _ => panic!("md5 rule must compile"),
-        };
-
-        // Scan WITH prefilter (normal operation).
-        let mut engine =
-            super::SastEngine::new(crate::scanner::sast::config::SastEngineConfig::new()).unwrap();
-        engine.with_rules(vec![md5_rule.clone()]).unwrap();
-        let report_with = engine.scan(dir.path()).unwrap();
-
-        // Scan WITHOUT prefilter: add a bare-$X rule to force always_analyze.
-        use crate::scanner::sast::rule::ir::{Formula, Leaf, RuleIr};
-        use crate::scanner::sast::rule::metadata::Severity;
-        let always_rule = RuleIr {
-            id: "always-analyze".to_string(),
-            message: "test".to_string(),
-            languages: vec!["rust".to_string()],
+    fn mk_rule(id: &str, languages: &[&str], formula: Formula) -> RuleIr {
+        RuleIr {
+            id: id.to_string(),
+            message: format!("{id} message"),
+            languages: languages.iter().map(|s| s.to_string()).collect(),
             severity: Severity::Warning,
             metadata: None,
-            formula: Formula::Leaf(Leaf::Pattern("$X".to_string())),
+            formula,
             fix: None,
-        };
-        let mut engine2 =
-            super::SastEngine::new(crate::scanner::sast::config::SastEngineConfig::new()).unwrap();
-        engine2
-            .with_rules(vec![md5_rule.clone(), always_rule])
-            .unwrap();
-        let report_without = engine2.scan(dir.path()).unwrap();
-
-        // Filter to only md5 rule matches for the comparison.
-        let relevant_with: Vec<_> = report_with
-            .matches
-            .iter()
-            .filter(|m| m.rule_id == "rust-md5-usage")
-            .collect();
-        let relevant_without: Vec<_> = report_without
-            .matches
-            .iter()
-            .filter(|m| m.rule_id == "rust-md5-usage")
-            .collect();
-
-        assert_eq!(
-            relevant_with.len(),
-            relevant_without.len(),
-            "prefilter must not change the number of md5 rule matches"
-        );
-
-        // Positive fixture must have matches; negative must have none.
-        let pos_matches: Vec<_> = relevant_with
-            .iter()
-            .filter(|m| m.path.ends_with("md5_positive.rs"))
-            .collect();
-        let neg_matches: Vec<_> = relevant_with
-            .iter()
-            .filter(|m| m.path.ends_with("md5_negative.rs"))
-            .collect();
-        assert!(
-            !pos_matches.is_empty(),
-            "md5 rule must match positive fixture"
-        );
-        assert!(
-            neg_matches.is_empty(),
-            "md5 rule must not match negative fixture"
-        );
-    }
-
-    /// Two sequential scans over the same fixtures must produce identical
-    /// sorted match sets.
-    #[test]
-    fn test_sast_engine_two_runs_produce_identical_sorted_output() {
-        use tempfile::TempDir;
-
-        let dir = TempDir::new().unwrap();
-        std::fs::write(
-            dir.path().join("md5_positive.rs"),
-            super::fixtures::MD5_POSITIVE,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("sha1_positive.rs"),
-            super::fixtures::SHA1_POSITIVE,
-        )
-        .unwrap();
-
-        let rules: Vec<_> = [BUNDLED_RULES[1].1, BUNDLED_RULES[2].1]
-            .iter()
-            .flat_map(|yaml| parse_and_compile(yaml).unwrap())
-            .filter_map(|r| match r.unwrap() {
-                CompileOutcome::Compiled(ir) => Some(ir),
-                _ => None,
-            })
-            .collect();
-
-        let mut engine =
-            super::SastEngine::new(crate::scanner::sast::config::SastEngineConfig::new()).unwrap();
-        engine.with_rules(rules).unwrap();
-
-        let report1 = engine.scan(dir.path()).unwrap();
-        let report2 = engine.scan(dir.path()).unwrap();
-
-        assert_eq!(
-            report1.matches.len(),
-            report2.matches.len(),
-            "two runs must produce the same number of matches"
-        );
-        for (m1, m2) in report1.matches.iter().zip(report2.matches.iter()) {
-            assert_eq!(m1.rule_id, m2.rule_id);
-            assert_eq!(m1.path, m2.path);
-            assert_eq!(m1.start, m2.start);
-            assert_eq!(m1.end, m2.end);
         }
     }
 
-    /// A file that contains binary content (NUL bytes) is silently skipped;
-    /// it must not cause the scan to fail or lose matches from other files.
-    #[test]
-    fn test_sast_engine_panic_in_one_file_does_not_lose_other_results() {
-        use tempfile::TempDir;
-
-        let dir = TempDir::new().unwrap();
-
-        // One readable file that produces matches.
-        std::fs::write(
-            dir.path().join("md5_positive.rs"),
-            super::fixtures::MD5_POSITIVE,
-        )
-        .unwrap();
-
-        // One binary file that must be skipped without aborting the scan.
-        std::fs::write(dir.path().join("binary.rs"), b"binary\0content").unwrap();
-
-        let md5_rule = match parse_and_compile(BUNDLED_RULES[1].1)
-            .unwrap()
-            .remove(0)
-            .unwrap()
-        {
-            CompileOutcome::Compiled(ir) => ir,
-            _ => panic!("md5 rule must compile"),
-        };
-
-        let mut engine =
-            super::SastEngine::new(crate::scanner::sast::config::SastEngineConfig::new()).unwrap();
-        engine.with_rules(vec![md5_rule]).unwrap();
-        let report = engine.scan(dir.path()).unwrap();
-
-        assert!(
-            !report.matches.is_empty(),
-            "matches from readable files must be collected even when other files are binary"
-        );
-        // Binary files are silently excluded by discover_files before reaching
-        // the per-file counter, so we only verify the scan completed without
-        // crashing and still produced results from the readable file.
+    fn pat(s: &str) -> Formula {
+        Formula::Leaf(Leaf::Pattern(s.to_string()))
     }
 
-    /// File counts in the report reflect the actual number of scanned and
-    /// skipped files.
-    #[test]
-    fn test_sast_engine_scan_counts_files_correctly() {
-        use crate::scanner::sast::rule::ir::{Formula, Leaf, RuleIr};
-        use crate::scanner::sast::rule::metadata::Severity;
-        use tempfile::TempDir;
+    /// Rules covering Or, regex, negation and Inside formulas.
+    fn differential_rules() -> Vec<RuleIr> {
+        vec![
+            mk_rule(
+                "or-rule",
+                &["rust"],
+                Formula::Or(vec![pat("md5::compute($D)"), pat("sha1::digest($D)")]),
+            ),
+            mk_rule(
+                "regex-rule",
+                &["regex"],
+                Formula::Leaf(Leaf::Regex(r"password\s*=\s*\S+".to_string())),
+            ),
+            mk_rule(
+                "negation-rule",
+                &["rust"],
+                Formula::And {
+                    conjuncts: vec![pat("foo_unsafe($A, $B)")],
+                    negations: vec![pat("foo_unsafe(0, $B)")],
+                    conditions: vec![],
+                    focus: vec![],
+                },
+            ),
+            mk_rule(
+                "inside-rule",
+                &["rust"],
+                Formula::And {
+                    conjuncts: vec![
+                        pat("danger_call($X)"),
+                        Formula::Inside(Box::new(pat("impl Server { $$$M }"))),
+                    ],
+                    negations: vec![],
+                    conditions: vec![],
+                    focus: vec![],
+                },
+            ),
+        ]
+    }
 
-        let dir = TempDir::new().unwrap();
-        std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
-        std::fs::write(dir.path().join("b.rs"), "fn main() {}").unwrap();
+    /// Write the multi-file differential fixture tree. Returns the number of
+    /// `.rs` files in it.
+    fn write_differential_tree(dir: &std::path::Path) -> usize {
+        let files: &[(&str, &str)] = &[
+            ("a.rs", "fn a() { let d = md5::compute(b\"x\"); }\n"),
+            ("b.rs", "fn b() { let d = sha1::digest(b\"y\"); }\n"),
+            ("c.rs", "fn c() { foo_unsafe(1, 2); foo_unsafe(0, 2); }\n"),
+            (
+                "d.rs",
+                "struct Server;\nimpl Server { fn run(&self) { danger_call(1); } }\n",
+            ),
+            ("d2.rs", "fn free() { danger_call(2); }\n"),
+            ("e.rs", "fn clean() { let x = 1 + 2; }\n"),
+            ("f.rs", "fn clean_two() { let y = 3 * 4; }\n"),
+            ("g.txt", "config\npassword = hunter2\n"),
+        ];
+        for (name, body) in files {
+            std::fs::write(dir.join(name), body).expect("fixture write must succeed");
+        }
+        files.iter().filter(|(n, _)| n.ends_with(".rs")).count()
+    }
 
-        let rule = RuleIr {
-            id: "always".to_string(),
-            message: "test".to_string(),
-            languages: vec!["rust".to_string()],
-            severity: Severity::Info,
-            metadata: None,
-            formula: Formula::Leaf(Leaf::Pattern("fn $F() {}".to_string())),
-            fix: None,
+    fn engine_with(rules: Vec<RuleIr>, jobs: usize, prefilter: bool) -> SastEngine {
+        let config = SastEngineConfig {
+            jobs,
+            ..SastEngineConfig::new()
         };
+        let mut engine = SastEngine::new(config).expect("engine must construct");
+        engine.with_rules(rules).expect("rules must load");
+        engine.with_prefilter(prefilter);
+        engine
+    }
 
-        let mut engine =
-            super::SastEngine::new(crate::scanner::sast::config::SastEngineConfig::new()).unwrap();
-        engine.with_rules(vec![rule]).unwrap();
-        let report = engine.scan(dir.path()).unwrap();
+    fn matches_json(detail: &SastScanDetail) -> Vec<u8> {
+        serde_json::to_vec(&detail.report.matches).expect("matches must serialise")
+    }
+
+    /// Prefilter soundness: multiple rule shapes over a multi-file tree must
+    /// produce byte-identical matches with the prefilter on and off, and the
+    /// prefilter must keep rejected files away from the parser.
+    #[test]
+    fn test_sast_engine_prefilter_soundness_differential() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let rust_files = write_differential_tree(dir.path());
+
+        let on = engine_with(differential_rules(), 0, true)
+            .scan_detailed(dir.path())
+            .expect("scan with prefilter");
+        let off = engine_with(differential_rules(), 0, false)
+            .scan_detailed(dir.path())
+            .expect("scan without prefilter");
 
         assert_eq!(
-            report.scanned_file_count, 2,
-            "both .rs files must be scanned"
+            matches_json(&on),
+            matches_json(&off),
+            "prefilter must not change the finding set"
         );
+
+        // Every rule shape must actually produce findings in the fixture.
+        for id in ["or-rule", "regex-rule", "negation-rule", "inside-rule"] {
+            assert!(
+                on.report.matches.iter().any(|m| m.rule_id == id),
+                "rule {id} must match the fixture"
+            );
+        }
+        // Negation: only the non-zero call is reported.
+        assert_eq!(
+            on.report
+                .matches
+                .iter()
+                .filter(|m| m.rule_id == "negation-rule")
+                .count(),
+            1
+        );
+        // Inside: only the call inside `impl Server` is reported.
+        assert!(
+            on.report
+                .matches
+                .iter()
+                .filter(|m| m.rule_id == "inside-rule")
+                .all(|m| m.path.ends_with("d.rs"))
+        );
+
+        // Parse-counter assertions: d2.rs, e.rs and f.rs carry no signal that
+        // satisfies any rule predicate and must never be parsed.
+        assert_eq!(on.prefiltered_file_count, 3);
+        assert_eq!(on.parse_count, rust_files - 3);
+        assert_eq!(off.prefiltered_file_count, 0);
+        assert_eq!(off.parse_count, rust_files);
+    }
+
+    /// An `Or` with a signal-less branch must make the rule always-analyse, so
+    /// the prefilter cannot drop files that match only that branch.
+    #[test]
+    fn test_sast_engine_prefilter_or_with_bare_branch_is_sound() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("a.rs"), "fn a() { md5::compute(1); }\n").expect("write");
+        std::fs::write(dir.path().join("e.rs"), "fn e() { let q = 7; }\n").expect("write");
+
+        let rules = vec![mk_rule(
+            "or-bare",
+            &["rust"],
+            Formula::Or(vec![pat("md5::compute($X)"), pat("$Y")]),
+        )];
+        let on = engine_with(rules.clone(), 1, true)
+            .scan_detailed(dir.path())
+            .expect("scan on");
+        let off = engine_with(rules, 1, false)
+            .scan_detailed(dir.path())
+            .expect("scan off");
+
+        assert_eq!(matches_json(&on), matches_json(&off));
+        assert!(
+            on.report.matches.iter().any(|m| m.path.ends_with("e.rs")),
+            "e.rs matches only the bare branch and must not be prefiltered"
+        );
+        assert_eq!(on.prefiltered_file_count, 0);
+        assert_eq!(on.parse_count, 2);
+    }
+
+    /// A regex-mode rule that fails to compile is skipped and must not
+    /// disable the prefilter for the remaining rules.
+    #[test]
+    fn test_sast_engine_skipped_regex_rule_does_not_disable_prefilter() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("a.rs"), "fn a() { md5::compute(1); }\n").expect("write");
+        std::fs::write(dir.path().join("e.rs"), "fn e() { let q = 7; }\n").expect("write");
+
+        let rules = vec![
+            mk_rule(
+                "bad-regex",
+                &["regex"],
+                Formula::Leaf(Leaf::Regex("(unclosed".to_string())),
+            ),
+            mk_rule("md5-rule", &["rust"], pat("md5::compute($X)")),
+        ];
+        let detail = engine_with(rules, 1, true)
+            .scan_detailed(dir.path())
+            .expect("scan");
+        assert_eq!(detail.report.skipped_rules.len(), 1);
+        assert_eq!(detail.prefiltered_file_count, 1);
+        assert_eq!(detail.report.matches.len(), 1);
+    }
+
+    /// Output must be byte-identical across repeated runs and across worker
+    /// counts (1, 4, and 0 meaning available parallelism).
+    #[test]
+    fn test_sast_engine_output_is_deterministic_across_jobs() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        write_differential_tree(dir.path());
+
+        let reference = engine_with(differential_rules(), 1, true)
+            .scan_detailed(dir.path())
+            .expect("jobs=1");
+        let reference_json = matches_json(&reference);
+        assert!(!reference.report.matches.is_empty());
+
+        for jobs in [1usize, 4, 0] {
+            let engine = engine_with(differential_rules(), jobs, true);
+            for _ in 0..2 {
+                let run = engine.scan_detailed(dir.path()).expect("scan");
+                assert_eq!(
+                    matches_json(&run),
+                    reference_json,
+                    "jobs={jobs} must produce identical output"
+                );
+                assert_eq!(
+                    run.report.scanned_file_count,
+                    reference.report.scanned_file_count
+                );
+                assert_eq!(
+                    run.report.skipped_file_count,
+                    reference.report.skipped_file_count
+                );
+            }
+        }
+
+        // Sorted by (path, start byte, end byte, rule id).
+        let keys: Vec<_> = reference
+            .report
+            .matches
+            .iter()
+            .map(|m| (m.path.clone(), m.start.byte, m.end.byte, m.rule_id.clone()))
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+    }
+
+    #[test]
+    fn test_resolve_jobs_zero_uses_available_parallelism() {
+        let expected = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        assert_eq!(resolve_jobs(0), expected);
+        assert!(resolve_jobs(0) >= 1);
+    }
+
+    #[test]
+    fn test_resolve_jobs_explicit_value_is_unchanged() {
+        assert_eq!(resolve_jobs(1), 1);
+        assert_eq!(resolve_jobs(7), 7);
+    }
+
+    /// A panic while evaluating one file is recorded as a per-target error
+    /// and does not lose matches from other files.
+    #[test]
+    fn test_sast_engine_panic_in_one_file_does_not_lose_other_results() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        for name in ["a.rs", "boom.rs", "c.rs"] {
+            std::fs::write(dir.path().join(name), "fn f() { md5::compute(1); }\n").expect("write");
+        }
+        let rules = vec![mk_rule("md5-rule", &["rust"], pat("md5::compute($X)"))];
+
+        let mut engine = engine_with(rules, 4, true);
+        engine.inject_fault_on_file("boom.rs");
+        let detail = engine.scan_detailed(dir.path()).expect("scan must survive");
+
+        let paths: Vec<_> = detail
+            .report
+            .matches
+            .iter()
+            .map(|m| m.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(paths, vec!["a.rs".to_string(), "c.rs".to_string()]);
+        assert_eq!(detail.panic_count, 1);
+        assert_eq!(detail.errors.len(), 1);
+        let err = &detail.errors[0];
+        assert_eq!(err.kind, ScanErrorKind::Panic);
+        assert!(err.path.as_ref().is_some_and(|p| p.ends_with("boom.rs")));
+        assert!(
+            err.message.contains("injected rule evaluation fault"),
+            "panic message must be preserved: {}",
+            err.message
+        );
+        // A panic is not a parse error and not a scanned or skipped file.
+        assert_eq!(detail.report.parse_error_count, 0);
+        assert_eq!(detail.report.scanned_file_count, 2);
+        assert_eq!(detail.report.skipped_file_count, 0);
+    }
+
+    /// Binary and oversized files rejected at discovery are counted as skipped.
+    #[test]
+    fn test_sast_engine_skipped_file_count_includes_discovery_skips() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("ok.rs"), "fn ok() {}\n").expect("write");
+        std::fs::write(dir.path().join("blob.bin"), b"bin\0ary").expect("write");
+        std::fs::write(dir.path().join("huge.rs"), vec![b'x'; 500]).expect("write");
+
+        let config = SastEngineConfig {
+            max_file_bytes: 200,
+            ..SastEngineConfig::new()
+        };
+        let mut engine = SastEngine::new(config).expect("engine");
+        engine
+            .with_rules(vec![mk_rule("any-fn", &["rust"], pat("fn $F() {}"))])
+            .expect("rules");
+        let report = engine.scan(dir.path()).expect("scan");
+
+        assert_eq!(report.scanned_file_count, 1);
+        assert_eq!(report.skipped_file_count, 2);
+    }
+
+    /// File counts in the report reflect the actual number of scanned files.
+    #[test]
+    fn test_sast_engine_scan_counts_files_correctly() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("a.rs"), "fn main() {}").expect("write");
+        std::fs::write(dir.path().join("b.rs"), "fn main() {}").expect("write");
+
+        let engine = engine_with(
+            vec![mk_rule("always", &["rust"], pat("fn $F() {}"))],
+            0,
+            true,
+        );
+        let report = engine.scan(dir.path()).expect("scan");
+        assert_eq!(report.scanned_file_count, 2);
+    }
+
+    /// Oversized files are rejected from metadata, before reading content.
+    #[test]
+    fn test_process_file_oversized_file_is_skipped_without_match() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let body = format!("fn f() {{ md5::compute(1); }}\n// {}\n", "x".repeat(400));
+        std::fs::write(dir.path().join("big.rs"), body).expect("write");
+        let config = SastEngineConfig {
+            max_file_bytes: 100,
+            jobs: 1,
+            ..SastEngineConfig::new()
+        };
+        let mut engine = SastEngine::new(config).expect("engine");
+        engine
+            .with_rules(vec![mk_rule("md5", &["rust"], pat("md5::compute($X)"))])
+            .expect("rules");
+        // Use scan_files so the discovery size filter is bypassed and the
+        // per-file metadata check is what rejects the file.
+        let detail = engine
+            .scan_files_detailed(dir.path(), &[PathBuf::from("big.rs")])
+            .expect("scan_files");
+        assert!(detail.report.matches.is_empty());
+        assert_eq!(detail.report.skipped_file_count, 1);
+        assert_eq!(detail.parse_count, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // scan_files
+    // -----------------------------------------------------------------------
+
+    fn md5_engine() -> SastEngine {
+        engine_with(
+            vec![mk_rule("md5-rule", &["rust"], pat("md5::compute($X)"))],
+            1,
+            true,
+        )
+    }
+
+    #[test]
+    fn test_scan_files_scans_only_listed_files() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        for name in ["a.rs", "b.rs"] {
+            std::fs::write(dir.path().join(name), "fn f() { md5::compute(1); }\n").expect("write");
+        }
+        // Mix a relative and an absolute entry; only a.rs is listed.
+        let report = md5_engine()
+            .scan_files(dir.path(), &[PathBuf::from("a.rs")])
+            .expect("scan_files");
+        assert_eq!(report.matches.len(), 1);
+        assert!(report.matches[0].path.ends_with("a.rs"));
+        assert!(!report.matches[0].path.is_absolute());
+
+        let abs = dir.path().join("b.rs");
+        let report = md5_engine().scan_files(dir.path(), &[abs]).expect("abs");
+        assert_eq!(report.matches.len(), 1);
+        assert!(report.matches[0].path.ends_with("b.rs"));
+    }
+
+    #[test]
+    fn test_scan_files_matches_equal_scan_for_same_files() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        write_differential_tree(dir.path());
+        let engine = engine_with(differential_rules(), 0, true);
+        let walked = engine.scan_detailed(dir.path()).expect("scan");
+        let listed: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        let direct = engine
+            .scan_files_detailed(dir.path(), &listed)
+            .expect("scan_files");
+        assert_eq!(matches_json(&walked), matches_json(&direct));
+    }
+
+    #[test]
+    fn test_scan_files_rejects_parent_dir_component() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let result = md5_engine().scan_files(dir.path(), &[PathBuf::from("../x.rs")]);
+        assert!(matches!(result, Err(SastError::FileRead { .. })));
+    }
+
+    #[test]
+    fn test_scan_files_rejects_absolute_path_outside_root() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let other = tempfile::TempDir::new().expect("tempdir");
+        let outside = other.path().join("x.rs");
+        std::fs::write(&outside, "fn x() {}").expect("write");
+        let result = md5_engine().scan_files(dir.path(), &[outside]);
+        assert!(matches!(result, Err(SastError::FileRead { .. })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_scan_files_rejects_symlink_escaping_root() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let other = tempfile::TempDir::new().expect("tempdir");
+        let target = other.path().join("secret.rs");
+        std::fs::write(&target, "fn x() { md5::compute(1); }").expect("write");
+        std::os::unix::fs::symlink(&target, dir.path().join("link.rs")).expect("symlink");
+        let result = md5_engine().scan_files(dir.path(), &[PathBuf::from("link.rs")]);
+        assert!(matches!(result, Err(SastError::FileRead { .. })));
+    }
+
+    #[test]
+    fn test_scan_files_missing_file_is_recorded_not_fatal() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("a.rs"), "fn f() { md5::compute(1); }\n").expect("write");
+        let detail = md5_engine()
+            .scan_files_detailed(
+                dir.path(),
+                &[PathBuf::from("a.rs"), PathBuf::from("missing.rs")],
+            )
+            .expect("scan_files");
+        assert_eq!(detail.report.matches.len(), 1);
+        assert_eq!(detail.errors.len(), 1);
+        assert_eq!(detail.errors[0].kind, ScanErrorKind::Read);
+        assert_eq!(detail.report.skipped_file_count, 1);
+    }
+
+    #[test]
+    fn test_scan_files_deduplicates_and_ignores_input_order() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        for name in ["a.rs", "b.rs"] {
+            std::fs::write(dir.path().join(name), "fn f() { md5::compute(1); }\n").expect("write");
+        }
+        let forward = md5_engine()
+            .scan_files_detailed(
+                dir.path(),
+                &[
+                    PathBuf::from("a.rs"),
+                    PathBuf::from("b.rs"),
+                    PathBuf::from("a.rs"),
+                ],
+            )
+            .expect("forward");
+        let reverse = md5_engine()
+            .scan_files_detailed(dir.path(), &[PathBuf::from("b.rs"), PathBuf::from("a.rs")])
+            .expect("reverse");
+        assert_eq!(forward.report.matches.len(), 2);
+        assert_eq!(matches_json(&forward), matches_json(&reverse));
+    }
+
+    #[test]
+    fn test_scan_files_nonexistent_root_returns_error() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let missing = dir.path().join("nope");
+        assert!(md5_engine().scan_files(&missing, &[]).is_err());
     }
 
     /// Ellipsis rewrite: function body with statement sequence matches.

@@ -158,6 +158,14 @@ pub fn embedded_rules() -> BTreeMap<&'static str, &'static str> {
         "builtin:security/rust_openssl_no_verify.yaml",
         include_str!("rules/security/rust_openssl_no_verify.yaml"),
     );
+    map.insert(
+        "builtin:security/rust_debug_logging_env.yaml",
+        include_str!("rules/security/rust_debug_logging_env.yaml"),
+    );
+    map.insert(
+        "builtin:security/rust_http_client_verbose.yaml",
+        include_str!("rules/security/rust_http_client_verbose.yaml"),
+    );
 
     map
 }

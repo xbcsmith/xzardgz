@@ -18,4 +18,5 @@ rules:
       confidence: HIGH
       category: security
       license: Apache-2.0
+      source-rule-url: https://github.com/xbcsmith/xzardgz/blob/main/src/scanner/sast/rules/security/regex_hardcoded_db_url.yaml
     pattern-regex: '"(?P<URL>(?:postgres|postgresql|mysql|mongodb|redis|mariadb)://[^@"\s]{1,}:[^@"\s]{1,}@[^"\s]+)"'

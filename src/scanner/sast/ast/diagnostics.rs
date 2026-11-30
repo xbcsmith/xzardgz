@@ -131,6 +131,14 @@ impl ErrorNodeDensity {
     /// tree is more degraded than the threshold are usually not worth
     /// running pattern rules against.
     ///
+    /// Semantics: the comparison is strict (`ratio() > threshold`), so a
+    /// ratio exactly equal to the threshold is NOT degraded. A file with zero
+    /// nodes has ratio `0.0` and is never degraded for any non-negative
+    /// threshold. A threshold of `0.0` therefore flags any file containing at
+    /// least one `ERROR` or `MISSING` node, and a threshold of `1.0` never
+    /// flags anything. This method only reports; it does not skip a file.
+    /// The caller decides what to do with a degraded tree.
+    ///
     /// # Arguments
     ///
     /// * `threshold` - Value in `[0.0, 1.0]`.  The function returns `true`

@@ -18,4 +18,5 @@ rules:
       confidence: MEDIUM
       category: security
       license: Apache-2.0
+      source-rule-url: https://github.com/xbcsmith/xzardgz/blob/main/src/scanner/sast/rules/crypto/rust_crc32_for_security.yaml
     pattern-regex: '(?i)\b(?:crc32(?:fast)?::(?:hash|checksum)|crc32c::crc32c|Hasher::finish|CRC32\.compute)\s*\('

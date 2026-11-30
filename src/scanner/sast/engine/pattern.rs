@@ -470,3 +470,42 @@ mod tests {
         assert_eq!(strictness_to_u8(MatchStrictness::Relaxed), 3);
     }
 }
+
+#[cfg(test)]
+mod scratch_exp {
+    use ast_grep_core::tree_sitter::LanguageExt;
+    use ast_grep_core::{MatchStrictness, Pattern};
+    use ast_grep_language::SupportLang;
+
+    #[test]
+    fn scratch_matrix() {
+        let cases: &[(&str, &str)] = &[
+            ("fn $F() { $$$A\n foo();\n $$$B }", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
+            ("fn $F() { $$$\n foo();\n $$$ }", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
+            ("fn $F() { $$$ foo(); }", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
+            ("fn $F() { $$$ foo(); $$$ }", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
+            ("fn $F() { $$$\n foo();\n }", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
+            ("fn $F() { foo();\n $$$\n bar(); }", "fn a() { foo(); x(); bar(); } fn b() { foo(); bar(); } fn c() { foo(); }"),
+            ("{ $$$\n foo();\n $$$ }", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
+            ("$$$\n foo();\n $$$", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
+        ];
+        const _X: () = ();
+
+        for (p, src) in cases {
+            let pat = Pattern::try_new(p, SupportLang::Rust);
+            match pat {
+                Err(e) => println!("PAT {:40?} => COMPILE ERR {e}", p),
+                Ok(pat) => {
+                    let pat = pat.with_strictness(MatchStrictness::Relaxed);
+                    let root = SupportLang::Rust.ast_grep(*src);
+                    let ms: Vec<String> = root
+                        .root()
+                        .find_all(&pat)
+                        .map(|m| m.text().to_string().replace('\n', " "))
+                        .collect();
+                    println!("PAT {:40?} => {} {:?}", p, ms.len(), ms);
+                }
+            }
+        }
+    }
+}

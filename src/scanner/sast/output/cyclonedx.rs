@@ -387,6 +387,7 @@ mod tests {
                 owasp: Some(vec!["A02:2021".to_string()]),
                 references: None,
                 license: Some("Apache-2.0".to_string()),
+                ..RuleMetadata::default()
             },
             fingerprint: "deadbeef_0".to_string(),
             fix: Some("RsaPrivateKey::new(&mut rng, 2048)".to_string()),

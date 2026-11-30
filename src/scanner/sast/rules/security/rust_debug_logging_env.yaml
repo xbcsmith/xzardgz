@@ -1,0 +1,31 @@
+rules:
+  - id: rust-debug-logging-env-forced
+    message: >
+      The process environment is forced to a verbose log level
+      (RUST_LOG=debug or trace) in code (CWE-489, CWE-532). Verbose logging
+      left enabled in production can write request bodies, tokens, and other
+      secrets to log files. Configure the log level through deployment
+      configuration instead of hardcoding it.
+    languages:
+      - rust
+    severity: WARNING
+    metadata:
+      cwe:
+        - CWE-489
+        - CWE-532
+      owasp:
+        - "A09:2021 - Security Logging and Monitoring Failures"
+      confidence: MEDIUM
+      category: security
+      license: Apache-2.0
+      source-rule-url: https://github.com/xbcsmith/xzardgz/blob/main/src/scanner/sast/rules/security/rust_debug_logging_env.yaml
+      technology:
+        - rust
+        - logging
+    patterns:
+      - pattern-either:
+          - pattern: std::env::set_var("RUST_LOG", $LEVEL)
+          - pattern: env::set_var("RUST_LOG", $LEVEL)
+      - metavariable-regex:
+          metavariable: $LEVEL
+          regex: '(?i)^"(debug|trace)(,.*)?"$'

@@ -512,6 +512,94 @@ pub enum SastCommands {
     Scan(SastScanArgs),
 }
 
+/// Output format accepted by `xzardgz sast scan --format`.
+///
+/// Validated at parse time: any other value is a clap usage error.
+///
+/// # Examples
+///
+/// ```
+/// use clap::ValueEnum;
+/// use xzardgz::cli::SastOutputFormat;
+///
+/// assert_eq!(
+///     SastOutputFormat::from_str("sarif", true).unwrap(),
+///     SastOutputFormat::Sarif
+/// );
+/// assert!(SastOutputFormat::from_str("xml", true).is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SastOutputFormat {
+    /// JSON array of match records (default).
+    Json,
+    /// SARIF 2.1.0 log.
+    Sarif,
+    /// CycloneDX 1.7 BOM with vulnerabilities.
+    Cyclonedx,
+}
+
+/// Severity threshold accepted by `xzardgz sast scan --severity`.
+///
+/// The plan levels are `info`, `low`, `medium`, `high` and `critical`; the
+/// engine-native names `warning` and `error` are accepted as aliases. An
+/// unrecognised level is a clap usage error.
+///
+/// # Examples
+///
+/// ```
+/// use xzardgz::cli::SastSeverityArg;
+/// use xzardgz::scanner::sast::rule::metadata::Severity;
+///
+/// assert_eq!(SastSeverityArg::Low.to_engine(), Severity::Info);
+/// assert_eq!(SastSeverityArg::Medium.to_engine(), Severity::Warning);
+/// assert_eq!(SastSeverityArg::Critical.to_engine(), Severity::Error);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SastSeverityArg {
+    /// Informational findings and above.
+    Info,
+    /// Low severity; maps to the engine `Info` level.
+    Low,
+    /// Medium severity; maps to the engine `Warning` level.
+    Medium,
+    /// High severity; maps to the engine `Error` level.
+    High,
+    /// Critical severity; maps to the engine `Error` level.
+    Critical,
+    /// Alias for the engine `Warning` level.
+    Warning,
+    /// Alias for the engine `Error` level.
+    Error,
+}
+
+impl SastSeverityArg {
+    /// Map the user-facing level to the engine severity scale.
+    ///
+    /// `Info`/`Low` map to `Info`, `Medium`/`Warning` to `Warning`, and
+    /// `High`/`Critical`/`Error` to `Error`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xzardgz::cli::SastSeverityArg;
+    /// use xzardgz::scanner::sast::rule::metadata::Severity;
+    ///
+    /// assert_eq!(SastSeverityArg::Info.to_engine(), Severity::Info);
+    /// assert_eq!(SastSeverityArg::Warning.to_engine(), Severity::Warning);
+    /// assert_eq!(SastSeverityArg::High.to_engine(), Severity::Error);
+    /// ```
+    pub fn to_engine(self) -> crate::scanner::sast::rule::metadata::Severity {
+        use crate::scanner::sast::rule::metadata::Severity;
+        match self {
+            SastSeverityArg::Info | SastSeverityArg::Low => Severity::Info,
+            SastSeverityArg::Medium | SastSeverityArg::Warning => Severity::Warning,
+            SastSeverityArg::High | SastSeverityArg::Critical | SastSeverityArg::Error => {
+                Severity::Error
+            }
+        }
+    }
+}
+
 /// Arguments for the `xzardgz sast scan` subcommand.
 ///
 /// Performs static application security testing (SAST) on a directory tree,
@@ -529,9 +617,9 @@ pub struct SastScanArgs {
     #[arg(long = "ruleset-path", value_name = "DIR")]
     pub ruleset_path: Vec<std::path::PathBuf>,
 
-    /// Output format: json (default), sarif, or cyclonedx.
-    #[arg(long, default_value = "json")]
-    pub format: String,
+    /// Output format.
+    #[arg(long, value_enum, ignore_case = true, default_value = "json")]
+    pub format: SastOutputFormat,
 
     /// Write output to FILE instead of stdout.
     #[arg(long, value_name = "FILE")]
@@ -541,9 +629,9 @@ pub struct SastScanArgs {
     #[arg(long, default_value = "0")]
     pub jobs: usize,
 
-    /// Minimum severity threshold: info, warning, or error.
-    #[arg(long, default_value = "warning")]
-    pub severity: String,
+    /// Minimum severity threshold: info, low, medium, high, critical (aliases: warning, error).
+    #[arg(long, value_enum, ignore_case = true, default_value = "warning")]
+    pub severity: SastSeverityArg,
 }
 
 // ---------------------------------------------------------------------------
@@ -560,10 +648,11 @@ pub enum RulesetCommands {
     List(RulesetListArgs),
     /// Fetch enabled sources, pin commits, verify licences, and write BundleManifest.
     Sync(RulesetSyncArgs),
-    /// Validate without scanning: check for unreachable URLs, missing branches,
-    /// and licence divergence.
+    /// Validate without scanning: invalid entries (error), unreachable URLs and
+    /// missing branches (warning), and licence divergence in installed bundles.
     Doctor(RulesetDoctorArgs),
-    /// Fetch a source, run the Phase 1 parser, and report the supported/gated split.
+    /// Fetch a source (or use the cache) and report a rule census with an
+    /// approximate supported/gated split.
     Assess(RulesetAssessArgs),
 }
 
@@ -591,8 +680,8 @@ pub struct RulesetSyncArgs {
 
 /// Arguments for `ruleset doctor`.
 ///
-/// Validates each source in the manifest for reachability, non-empty branches,
-/// and licence consistency without performing any network operations.
+/// Validates each source entry (configuration errors fail the command) and
+/// contacts enabled sources with an ls-remote style check (staleness only warns).
 #[derive(Debug, Clone, Args)]
 pub struct RulesetDoctorArgs {
     /// Path to the sources.yaml manifest to validate.
@@ -602,8 +691,8 @@ pub struct RulesetDoctorArgs {
 
 /// Arguments for `ruleset assess`.
 ///
-/// Fetches a single source, parses its rules, and reports the
-/// supported/gated rule split.
+/// Fetches a single source (or reuses the cache), then reports a rule census
+/// and an approximate supported/gated split.
 #[derive(Debug, Clone, Args)]
 pub struct RulesetAssessArgs {
     /// Source ID to assess.
@@ -620,6 +709,89 @@ mod tests {
     /// Parse CLI arguments from a string slice, returning a `clap::Error` on failure.
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
+    }
+
+    // -----------------------------------------------------------------------
+    // sast scan subcommand
+    // -----------------------------------------------------------------------
+
+    fn parse_sast(extra: &[&str]) -> Result<SastScanArgs, clap::Error> {
+        let mut argv = vec!["xzardgz", "sast", "scan"];
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv)?.command {
+            Commands::Sast {
+                command: SastCommands::Scan(args),
+            } => Ok(args),
+            _ => panic!("expected sast scan command"),
+        }
+    }
+
+    #[test]
+    fn test_sast_scan_defaults_are_json_and_warning() {
+        let args = parse_sast(&["."]).unwrap();
+        assert_eq!(args.format, SastOutputFormat::Json);
+        assert_eq!(args.severity, SastSeverityArg::Warning);
+        assert_eq!(args.jobs, 0);
+        assert!(args.output.is_none());
+    }
+
+    #[test]
+    fn test_sast_scan_missing_path_is_usage_error() {
+        let err = parse_sast(&[]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn test_sast_scan_accepts_each_format() {
+        for (name, want) in [
+            ("json", SastOutputFormat::Json),
+            ("sarif", SastOutputFormat::Sarif),
+            ("cyclonedx", SastOutputFormat::Cyclonedx),
+            ("SARIF", SastOutputFormat::Sarif),
+        ] {
+            assert_eq!(parse_sast(&[".", "--format", name]).unwrap().format, want);
+        }
+    }
+
+    #[test]
+    fn test_sast_scan_invalid_format_is_usage_error() {
+        let err = parse_sast(&[".", "--format", "xml"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn test_sast_scan_accepts_plan_severity_levels_and_aliases() {
+        for name in [
+            "info", "low", "medium", "high", "critical", "warning", "error",
+        ] {
+            assert!(
+                parse_sast(&[".", "--severity", name]).is_ok(),
+                "severity {name} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sast_scan_invalid_severity_is_usage_error() {
+        let err = parse_sast(&[".", "--severity", "catastrophic"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn test_sast_severity_to_engine_maps_all_levels() {
+        use crate::scanner::sast::rule::metadata::Severity;
+        let expected = [
+            (SastSeverityArg::Info, Severity::Info),
+            (SastSeverityArg::Low, Severity::Info),
+            (SastSeverityArg::Medium, Severity::Warning),
+            (SastSeverityArg::Warning, Severity::Warning),
+            (SastSeverityArg::High, Severity::Error),
+            (SastSeverityArg::Critical, Severity::Error),
+            (SastSeverityArg::Error, Severity::Error),
+        ];
+        for (arg, sev) in expected {
+            assert_eq!(arg.to_engine(), sev);
+        }
     }
 
     // -----------------------------------------------------------------------

@@ -56,6 +56,22 @@ pub enum RuleParseError {
         reason: String,
     },
 
+    /// A construct appears in a position where it is not legal.
+    ///
+    /// `pattern-not*`, `pattern-inside`, `metavariable-*`, and
+    /// `focus-metavariable` are only legal as terms of a `patterns:` list. They
+    /// are rejected (rather than silently dropped) at the rule root and as items
+    /// of a `pattern-either:` list.
+    #[error("construct '{construct}' is not allowed {context} in rule '{rule_id}'")]
+    MisplacedConstruct {
+        /// The YAML key that was found in an illegal position.
+        construct: String,
+        /// The rule that contained the misplaced construct.
+        rule_id: String,
+        /// Where the construct was found (e.g. `at the rule root`).
+        context: String,
+    },
+
     /// The rule's formula root is absent or ambiguous.
     ///
     /// Raised when zero or more than one of `pattern`, `patterns`,
@@ -87,27 +103,47 @@ pub enum RuleParseError {
 /// evaluation.
 ///
 /// [`RuleIr`]: crate::scanner::sast::rule::ir::RuleIr
-#[derive(Debug, Clone)]
+///
+/// # Examples
+///
+/// ```
+/// use xzardgz::scanner::sast::error::SkipReason;
+///
+/// let reason = SkipReason::TaintMode;
+/// assert_eq!(reason, SkipReason::TaintMode);
+/// assert_eq!(reason.to_string(), "rule uses mode: taint, which is not supported");
+/// ```
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
     /// Rule declares `mode: taint`.
+    #[error("rule uses mode: taint, which is not supported")]
     TaintMode,
     /// Rule declares `mode: join`.
+    #[error("rule uses mode: join, which is not supported")]
     JoinMode,
     /// Rule declares `mode: extract`.
+    #[error("rule uses mode: extract, which is not supported")]
     ExtractMode,
     /// Rule declares `mode: step`.
+    #[error("rule uses mode: step, which is not supported")]
     StepMode,
     /// Rule uses `fix-regex`, which requires regex-based autofix not yet supported.
+    #[error("rule uses fix-regex, which is not supported")]
     FixRegex,
     /// Rule or pattern term uses `pattern-propagators`.
+    #[error("rule uses pattern-propagators, which is not supported")]
     PatternPropagators,
     /// A pattern string contains deep-expression syntax (`<... ... ...>`).
+    #[error("pattern uses deep-expression syntax (<... ...>), which is not supported")]
     DeepExpression,
     /// A pattern string contains typed-metavariable syntax (`(TypeName $X)`).
+    #[error("pattern uses typed-metavariable syntax ((Type $X)), which is not supported")]
     TypedMetavariable,
     /// A pattern term uses `metavariable-analysis`.
+    #[error("rule uses metavariable-analysis, which is not supported")]
     MetavariableAnalysis,
     /// None of the rule's declared languages are supported by this engine.
+    #[error("none of the rule languages {0:?} are supported")]
     NoSupportedLanguage(Vec<String>),
     /// A `metavariable-comparison` expression uses constructs outside the supported grammar.
     ///
@@ -115,12 +151,15 @@ pub enum SkipReason {
     /// integer/float literals, metavariable references, `< <= > >= == !=`, and
     /// `and` / `or` / `not`. Any other construct (arithmetic, parentheses, function
     /// calls, etc.) produces this reason and causes the rule to be skipped entirely.
+    /// A `base` option outside `2..=36` is also reported with this reason.
+    #[error("metavariable-comparison uses an unsupported expression or base")]
     UnsupportedComparison,
     /// A `metavariable-pattern` condition exceeded the maximum recursion depth (10).
     ///
     /// Recursion occurs when the bound code of a metavariable is itself evaluated
     /// against patterns that contain further `metavariable-pattern` conditions.
     /// The depth is capped at 10 to prevent stack overflows.
+    #[error("metavariable-pattern recursion limit (10) exceeded")]
     RecursionLimitExceeded,
 }
 
@@ -259,6 +298,49 @@ mod tests {
             field: "languages".to_string(),
         };
         assert!(err.to_string().contains("languages"));
+    }
+
+    #[test]
+    fn test_skip_reason_display_is_nonempty_for_every_variant() {
+        let all = vec![
+            SkipReason::TaintMode,
+            SkipReason::JoinMode,
+            SkipReason::ExtractMode,
+            SkipReason::StepMode,
+            SkipReason::FixRegex,
+            SkipReason::PatternPropagators,
+            SkipReason::DeepExpression,
+            SkipReason::TypedMetavariable,
+            SkipReason::MetavariableAnalysis,
+            SkipReason::NoSupportedLanguage(vec!["cobol".to_string()]),
+            SkipReason::UnsupportedComparison,
+            SkipReason::RecursionLimitExceeded,
+        ];
+        for r in &all {
+            assert!(!r.to_string().is_empty(), "{r:?} must have a Display");
+        }
+        assert!(all[9].to_string().contains("cobol"));
+    }
+
+    #[test]
+    fn test_skip_reason_partial_eq_distinguishes_variants_and_payloads() {
+        assert_eq!(SkipReason::TaintMode, SkipReason::TaintMode);
+        assert_ne!(SkipReason::TaintMode, SkipReason::JoinMode);
+        assert_ne!(
+            SkipReason::NoSupportedLanguage(vec!["a".to_string()]),
+            SkipReason::NoSupportedLanguage(vec!["b".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_rule_parse_error_misplaced_construct_display_names_construct() {
+        let err = RuleParseError::MisplacedConstruct {
+            construct: "pattern-not".to_string(),
+            rule_id: "r1".to_string(),
+            context: "at the rule root".to_string(),
+        };
+        let s = err.to_string();
+        assert!(s.contains("pattern-not") && s.contains("r1") && s.contains("rule root"));
     }
 
     #[test]

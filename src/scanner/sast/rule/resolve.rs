@@ -1,4 +1,4 @@
-//! Four-level ruleset search path and rule-id namespacing.
+//! Four-level ruleset search path, rule-id precedence and rule-id namespacing.
 //!
 //! # Search path (decreasing priority)
 //!
@@ -7,15 +7,50 @@
 //! | 1     | `ResolveConfig::cli_rulesets` (builtin ids or filesystem paths) and      |
 //! |       | `ResolveConfig::cli_ruleset_paths` (extra search directories)            |
 //! | 2     | `XZARDGZ_SAST_RULESET_PATHS` environment variable (colon-separated dirs) |
-//! | 3     | `~/.config/xzardgz/rulesets/` user rulesets directory                   |
-//! | 4     | Embedded built-in rules: loaded only when levels 1-3 provide no rules   |
+//! | 3     | `~/.config/xzardgz/rulesets/` user rulesets directory                    |
+//! | 4     | Embedded built-in rules: loaded when no explicit ruleset resolved and    |
+//! |       | levels 2 and 3 provided no rules                                         |
+//!
+//! Level 3 is exactly `<home>/.config/xzardgz/rulesets` on every platform
+//! (built from [`dirs::home_dir`]); it is deliberately NOT
+//! [`dirs::config_dir`], which is `~/Library/Application Support` on macOS.
+//!
+//! # Namespacing
 //!
 //! Rules from every source are namespaced as `"<ruleset_id>::<base_rule_id>"`.
-//! Missing external directories are logged as warnings and skipped rather than
-//! causing a hard failure.
+//! Two different rulesets that define the same base id therefore produce two
+//! distinct namespaced ids.
+//!
+//! # Precedence (shadowing)
+//!
+//! A rule id present at several search-path levels resolves to the highest
+//! priority level. The shadowing key is the **base rule id** (`rule.id`, the
+//! `id:` field in the YAML), compared across levels 1 to 4. A rule whose base
+//! id was already supplied by a higher-priority level is dropped (and
+//! recorded in [`ResolveOutcome::shadowed`]); duplicates are never
+//! concatenated. Within a single level, rules from different rulesets keep
+//! their distinct namespaced ids and coexist; an identical namespaced id seen
+//! twice inside one level keeps the first occurrence.
+//!
+//! # Failure handling
+//!
+//! Missing or unusable ruleset sources never abort resolution. They are
+//! recorded as typed [`SkippedRuleset`] entries and human-readable
+//! [`ResolveOutcome::warnings`], and also logged with [`tracing::warn!`]. When
+//! every explicit `cli_rulesets` entry is unusable, resolution falls back to
+//! the embedded builtin set.
+//!
+//! # Boundary
+//!
+//! This module belongs to the SAST engine and must not import from
+//! `src/clients/`. The ruleset cache is read through a tiny private
+//! deserialiser of the on-disk layout
+//! `<cache_root>/<source_id>/<resolved_commit>/bundle_manifest.yaml`.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 
+use serde::Deserialize;
 use tracing::warn;
 use walkdir::WalkDir;
 
@@ -181,6 +216,11 @@ pub fn load_rules_from_dir(dir: &Path, ruleset_id: &str) -> Result<Vec<Namespace
             continue;
         }
 
+        // The cache bundle manifest lives beside cached rules and is not a rule file.
+        if path.file_name().and_then(|n| n.to_str()) == Some(BUNDLE_MANIFEST_FILE) {
+            continue;
+        }
+
         let path_str = path.to_string_lossy().into_owned();
 
         let yaml = std::fs::read_to_string(path).map_err(|e| SastError::RuleRead {
@@ -291,25 +331,222 @@ pub fn load_builtin_ruleset(ruleset_id: &str) -> Result<Vec<NamespacedRule>, Sas
 }
 
 // ---------------------------------------------------------------------------
+// Outcome types
+// ---------------------------------------------------------------------------
+
+/// File name of the bundle manifest inside a ruleset cache entry.
+///
+/// The name is part of the on-disk cache layout shared with the ruleset
+/// acquisition client. It is reserved: it is never parsed as a rule file.
+const BUNDLE_MANIFEST_FILE: &str = "bundle_manifest.yaml";
+
+/// Typed reason why a ruleset source was not loaded.
+///
+/// # Examples
+///
+/// ```
+/// use xzardgz::scanner::sast::rule::resolve::RulesetSkipReason;
+///
+/// let reason = RulesetSkipReason::NotAllowedByPolicy {
+///     license_class: "StrongCopyleft".to_string(),
+/// };
+/// assert!(reason.to_string().contains("licence policy"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RulesetSkipReason {
+    /// The ruleset path does not exist or is not a directory.
+    PathMissing(PathBuf),
+
+    /// A `builtin:` id that is not in the embedded catalogue.
+    UnknownBuiltin,
+
+    /// No cache entry exists for the requested `(source_id, commit)`.
+    NotCached,
+
+    /// The cache entry exists but its bundle manifest could not be parsed.
+    ManifestUnreadable,
+
+    /// The bundle manifest says the licence policy does not allow loading.
+    NotAllowedByPolicy {
+        /// Licence class recorded in the manifest (`"Unknown"` when absent).
+        license_class: String,
+    },
+
+    /// The source id or commit is not a single safe path component.
+    InvalidCacheKey,
+}
+
+impl std::fmt::Display for RulesetSkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RulesetSkipReason::PathMissing(p) => {
+                write!(
+                    f,
+                    "path does not exist or is not a directory: {}",
+                    p.display()
+                )
+            }
+            RulesetSkipReason::UnknownBuiltin => write!(f, "unknown builtin ruleset id"),
+            RulesetSkipReason::NotCached => write!(f, "no cached ruleset found"),
+            RulesetSkipReason::ManifestUnreadable => {
+                write!(f, "cached bundle manifest is unreadable")
+            }
+            RulesetSkipReason::NotAllowedByPolicy { license_class } => {
+                write!(f, "not allowed by licence policy (class: {license_class})")
+            }
+            RulesetSkipReason::InvalidCacheKey => {
+                write!(f, "source id or commit is not a valid cache key")
+            }
+        }
+    }
+}
+
+/// A ruleset source that was requested but not loaded, with the reason.
+///
+/// # Examples
+///
+/// ```
+/// use xzardgz::scanner::sast::rule::resolve::{RulesetSkipReason, SkippedRuleset};
+///
+/// let s = SkippedRuleset {
+///     ruleset_id: "builtin:nope".to_string(),
+///     reason: RulesetSkipReason::UnknownBuiltin,
+/// };
+/// assert_eq!(s.reason, RulesetSkipReason::UnknownBuiltin);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedRuleset {
+    /// Identifier of the skipped ruleset (builtin id, path, or source id).
+    pub ruleset_id: String,
+
+    /// Why the ruleset was skipped.
+    pub reason: RulesetSkipReason,
+}
+
+/// Result of ruleset resolution: the rules plus everything that was skipped.
+///
+/// # Examples
+///
+/// ```
+/// use xzardgz::scanner::sast::rule::resolve::{
+///     ResolveConfig, SearchPaths, resolve_rules_in,
+/// };
+///
+/// let config = ResolveConfig {
+///     cli_rulesets: vec!["/nonexistent/xzardgz/doc/rules".to_string()],
+///     cli_ruleset_paths: vec![],
+/// };
+/// let outcome = resolve_rules_in(&config, &SearchPaths::default()).unwrap();
+/// assert!(!outcome.warnings.is_empty());
+/// assert!(!outcome.rules.is_empty()); // builtin fallback
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct ResolveOutcome {
+    /// Resolved rules in priority order (highest priority level first).
+    pub rules: Vec<NamespacedRule>,
+
+    /// Sources that were requested but not loaded.
+    pub skipped: Vec<SkippedRuleset>,
+
+    /// Namespaced ids of rules dropped because a higher-priority level
+    /// already supplied the same base rule id.
+    pub shadowed: Vec<String>,
+
+    /// Human-readable warnings (one per skipped source, plus fallback notes).
+    pub warnings: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// SearchPaths
+// ---------------------------------------------------------------------------
+
+/// Filesystem inputs for search-path levels 2 and 3.
+///
+/// [`SearchPaths::from_environment`] builds the production value; tests and
+/// embedders construct their own to stay hermetic.
+///
+/// # Examples
+///
+/// ```
+/// use xzardgz::scanner::sast::rule::resolve::SearchPaths;
+///
+/// let sp = SearchPaths::default();
+/// assert!(sp.env_dirs.is_empty());
+/// assert!(sp.user_dir.is_none());
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct SearchPaths {
+    /// Level 2 directories (from `XZARDGZ_SAST_RULESET_PATHS`).
+    pub env_dirs: Vec<PathBuf>,
+
+    /// Level 3 user rulesets directory; a missing directory is skipped silently.
+    pub user_dir: Option<PathBuf>,
+}
+
+impl SearchPaths {
+    /// Build the search paths from the process environment and home directory.
+    ///
+    /// Level 2 is read from `XZARDGZ_SAST_RULESET_PATHS` (split with the
+    /// platform path-list separator). Level 3 is [`user_rulesets_dir`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xzardgz::scanner::sast::rule::resolve::SearchPaths;
+    ///
+    /// let sp = SearchPaths::from_environment();
+    /// if let Some(dir) = &sp.user_dir {
+    ///     assert!(dir.ends_with(".config/xzardgz/rulesets"));
+    /// }
+    /// ```
+    pub fn from_environment() -> Self {
+        let env_dirs = std::env::var_os("XZARDGZ_SAST_RULESET_PATHS")
+            .map(|v| {
+                std::env::split_paths(&v)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        SearchPaths {
+            env_dirs,
+            user_dir: user_rulesets_dir(),
+        }
+    }
+}
+
+/// The level 3 user rulesets directory: `<home>/.config/xzardgz/rulesets`.
+///
+/// This is intentionally built from [`dirs::home_dir`] rather than
+/// [`dirs::config_dir`] so that the location is identical on Linux and macOS
+/// (on macOS `config_dir` is `~/Library/Application Support`).
+///
+/// # Returns
+///
+/// `None` when the home directory cannot be determined.
+///
+/// # Examples
+///
+/// ```
+/// use xzardgz::scanner::sast::rule::resolve::user_rulesets_dir;
+///
+/// if let Some(dir) = user_rulesets_dir() {
+///     assert!(dir.ends_with(".config/xzardgz/rulesets"));
+/// }
+/// ```
+pub fn user_rulesets_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".config").join("xzardgz").join("rulesets"))
+}
+
+// ---------------------------------------------------------------------------
 // resolve_rules
 // ---------------------------------------------------------------------------
 
-/// Resolve rules from the four-level search path.
+/// Resolve rules from the four-level search path using the real environment.
 ///
-/// Returns all compiled rules with their ruleset namespacing applied.
-/// Never fails due to missing external paths; logs warnings instead.
-///
-/// # Search order (highest priority first)
-///
-/// 1. `config.cli_rulesets`: entries beginning with `"builtin:"` are loaded
-///    from the embedded catalogue; all other entries are treated as filesystem
-///    directory paths.
-/// 2. `config.cli_ruleset_paths`: each directory is walked for `.yaml` files.
-/// 3. `XZARDGZ_SAST_RULESET_PATHS` environment variable: colon-separated
-///    (Unix) or semicolon-separated (Windows) list of directories.
-/// 4. `~/.config/xzardgz/rulesets/` user rulesets directory.
-/// 5. Embedded defaults (`"builtin:crypto"` and `"builtin:security"`): loaded
-///    only when `cli_rulesets` is empty and levels 3-4 found no YAML files.
+/// Convenience wrapper over [`resolve_rules_in`] with
+/// [`SearchPaths::from_environment`] that returns only the rules. Warnings are
+/// logged with [`tracing::warn!`]; use [`resolve_rules_in`] when the caller
+/// needs them as data.
 ///
 /// # Arguments
 ///
@@ -319,124 +556,336 @@ pub fn load_builtin_ruleset(ruleset_id: &str) -> Result<Vec<NamespacedRule>, Sas
 ///
 /// Returns [`SastError`] only on hard parse errors in rule files that were
 /// found and read successfully.
+///
+/// # Examples
+///
+/// ```
+/// use xzardgz::scanner::sast::rule::resolve::{ResolveConfig, resolve_rules};
+///
+/// let rules = resolve_rules(&ResolveConfig {
+///     cli_rulesets: vec!["builtin:crypto".to_string()],
+///     cli_ruleset_paths: vec![],
+/// })
+/// .unwrap();
+/// assert!(rules.iter().all(|r| r.ruleset_id == "builtin:crypto"));
+/// ```
 pub fn resolve_rules(config: &ResolveConfig) -> Result<Vec<NamespacedRule>, SastError> {
-    let mut rules = Vec::new();
+    resolve_rules_in(config, &SearchPaths::from_environment()).map(|o| o.rules)
+}
 
-    // Level 1a: cli_rulesets - builtin catalogue ids or filesystem paths.
+/// Resolve rules from the four-level search path with injectable inputs.
+///
+/// # Search order (highest priority first)
+///
+/// 1. `config.cli_rulesets` (builtin ids or directories) then
+///    `config.cli_ruleset_paths` (directories).
+/// 2. `search.env_dirs`.
+/// 3. `search.user_dir` (a missing directory is skipped silently).
+/// 4. Embedded `builtin:crypto` and `builtin:security`, used when no
+///    `cli_rulesets` entry resolved and levels 2 and 3 found no rules.
+///
+/// A `cli_rulesets` entry that does not exist (or an unknown `builtin:` id)
+/// is recorded in [`ResolveOutcome::skipped`] and
+/// [`ResolveOutcome::warnings`]; if no entry resolves, the builtin set is
+/// used instead of returning zero rules.
+///
+/// Rules with a base id already supplied by a higher-priority level are
+/// dropped (see the module docs for the exact key).
+///
+/// # Arguments
+///
+/// * `config` - Level 1 inputs.
+/// * `search` - Level 2 and 3 inputs.
+///
+/// # Errors
+///
+/// Returns [`SastError`] only on hard parse errors in rule files that were
+/// found and read successfully.
+///
+/// # Examples
+///
+/// ```
+/// use xzardgz::scanner::sast::rule::resolve::{
+///     ResolveConfig, SearchPaths, resolve_rules_in,
+/// };
+///
+/// let outcome =
+///     resolve_rules_in(&ResolveConfig::default(), &SearchPaths::default()).unwrap();
+/// assert!(outcome.rules.len() >= 25);
+/// assert!(outcome.warnings.is_empty());
+/// ```
+pub fn resolve_rules_in(
+    config: &ResolveConfig,
+    search: &SearchPaths,
+) -> Result<ResolveOutcome, SastError> {
+    let mut skipped: Vec<SkippedRuleset> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // Level 1: explicit CLI / config rulesets, then extra search directories.
+    let mut level1: Vec<NamespacedRule> = Vec::new();
+    let mut explicit_resolved = false;
     for entry in &config.cli_rulesets {
         if entry.starts_with("builtin:") {
-            rules.extend(load_builtin_ruleset(entry)?);
+            let found = load_builtin_ruleset(entry)?;
+            if found.is_empty() {
+                skipped.push(SkippedRuleset {
+                    ruleset_id: entry.clone(),
+                    reason: RulesetSkipReason::UnknownBuiltin,
+                });
+            } else {
+                explicit_resolved = true;
+                level1.extend(found);
+            }
         } else {
             let path = PathBuf::from(entry);
-            rules.extend(load_rules_from_dir(&path, entry)?);
+            if path.is_dir() {
+                explicit_resolved = true;
+                level1.extend(load_rules_from_dir(&path, entry)?);
+            } else {
+                skipped.push(SkippedRuleset {
+                    ruleset_id: entry.clone(),
+                    reason: RulesetSkipReason::PathMissing(path),
+                });
+            }
         }
     }
-
-    // Level 1b: cli_ruleset_paths - explicit extra search directories.
     for dir in &config.cli_ruleset_paths {
         let ruleset_id = dir.to_string_lossy().into_owned();
-        rules.extend(load_rules_from_dir(dir, &ruleset_id)?);
-    }
-
-    // Levels 2 and 3: check for external YAML files.
-    // Track whether any were found to control the embedded fallback (level 4).
-    let mut external_found = false;
-
-    // Level 2: XZARDGZ_SAST_RULESET_PATHS environment variable.
-    if let Ok(env_paths) = std::env::var("XZARDGZ_SAST_RULESET_PATHS") {
-        // Colon-separated on Unix; semicolon-separated on Windows.
-        let separator = if cfg!(windows) { ';' } else { ':' };
-        for dir_str in env_paths.split(separator).filter(|s| !s.is_empty()) {
-            let dir = PathBuf::from(dir_str);
-            let found = load_rules_from_dir(&dir, dir_str)?;
-            if !found.is_empty() {
-                external_found = true;
-            }
-            rules.extend(found);
+        if dir.is_dir() {
+            level1.extend(load_rules_from_dir(dir, &ruleset_id)?);
+        } else {
+            skipped.push(SkippedRuleset {
+                ruleset_id,
+                reason: RulesetSkipReason::PathMissing(dir.clone()),
+            });
         }
     }
 
-    // Level 3: ~/.config/xzardgz/rulesets/ user rulesets directory.
-    if let Some(config_base) = dirs::config_dir() {
-        let user_dir = config_base.join("xzardgz").join("rulesets");
+    // Level 2: environment-supplied directories.
+    let mut level2: Vec<NamespacedRule> = Vec::new();
+    for dir in &search.env_dirs {
+        let ruleset_id = dir.to_string_lossy().into_owned();
+        if dir.is_dir() {
+            level2.extend(load_rules_from_dir(dir, &ruleset_id)?);
+        } else {
+            skipped.push(SkippedRuleset {
+                ruleset_id,
+                reason: RulesetSkipReason::PathMissing(dir.clone()),
+            });
+        }
+    }
+
+    // Level 3: user rulesets directory; commonly absent, so skipped silently.
+    let mut level3: Vec<NamespacedRule> = Vec::new();
+    if let Some(user_dir) = &search.user_dir
+        && user_dir.is_dir()
+    {
         let ruleset_id = user_dir.to_string_lossy().into_owned();
-        let found = load_rules_from_dir(&user_dir, &ruleset_id)?;
-        if !found.is_empty() {
-            external_found = true;
-        }
-        rules.extend(found);
+        level3.extend(load_rules_from_dir(user_dir, &ruleset_id)?);
     }
 
     // Level 4: embedded defaults.
-    // Activated only when cli_rulesets is empty AND levels 2-3 found no YAML files.
-    if config.cli_rulesets.is_empty() && !external_found {
-        rules.extend(load_builtin_ruleset("builtin:crypto")?);
-        rules.extend(load_builtin_ruleset("builtin:security")?);
+    let external_found = !level2.is_empty() || !level3.is_empty();
+    let mut level4: Vec<NamespacedRule> = Vec::new();
+    if !explicit_resolved && !external_found {
+        if !config.cli_rulesets.is_empty() {
+            warnings.push(
+                "none of the requested rulesets could be resolved; \
+                 falling back to the builtin ruleset"
+                    .to_string(),
+            );
+        }
+        level4.extend(load_builtin_ruleset("builtin:crypto")?);
+        level4.extend(load_builtin_ruleset("builtin:security")?);
     }
 
-    Ok(rules)
+    for s in &skipped {
+        warnings.push(format!("ruleset '{}' skipped: {}", s.ruleset_id, s.reason));
+    }
+    for w in &warnings {
+        warn!("{w}");
+    }
+
+    let (rules, shadowed) = merge_levels(vec![level1, level2, level3, level4]);
+    Ok(ResolveOutcome {
+        rules,
+        skipped,
+        shadowed,
+        warnings,
+    })
+}
+
+/// Merge per-level rule lists in priority order, applying shadowing.
+///
+/// Returns the merged rules and the namespaced ids that were shadowed.
+fn merge_levels(levels: Vec<Vec<NamespacedRule>>) -> (Vec<NamespacedRule>, Vec<String>) {
+    let mut merged: Vec<NamespacedRule> = Vec::new();
+    let mut shadowed: Vec<String> = Vec::new();
+    // Base ids supplied by strictly higher-priority levels.
+    let mut higher_base_ids: HashSet<String> = HashSet::new();
+
+    for level in levels {
+        let mut level_base_ids: HashSet<String> = HashSet::new();
+        let mut level_ns_ids: HashSet<String> = HashSet::new();
+        for nr in level {
+            if higher_base_ids.contains(&nr.rule.id) {
+                shadowed.push(nr.namespaced_id);
+                continue;
+            }
+            if !level_ns_ids.insert(nr.namespaced_id.clone()) {
+                // Same namespaced id twice in one level: first occurrence wins.
+                shadowed.push(nr.namespaced_id);
+                continue;
+            }
+            level_base_ids.insert(nr.rule.id.clone());
+            merged.push(nr);
+        }
+        higher_base_ids.extend(level_base_ids);
+    }
+
+    (merged, shadowed)
 }
 
 // ---------------------------------------------------------------------------
 // load_cached_ruleset
 // ---------------------------------------------------------------------------
 
+/// Minimal view of the `bundle_manifest.yaml` written by the ruleset client.
+///
+/// Only the fields the engine needs are read; unknown fields are ignored so
+/// the client may extend its manifest without breaking the engine. A missing
+/// `allowed_by_policy` defaults to `false` (fail closed).
+#[derive(Debug, Deserialize)]
+struct CachedManifestView {
+    /// Whether the licence policy allowed this bundle at fetch time.
+    #[serde(default)]
+    allowed_by_policy: bool,
+
+    /// Licence class name recorded at fetch time (for diagnostics).
+    #[serde(default)]
+    license_class: Option<String>,
+}
+
+/// The default ruleset cache root: `<cache_dir>/xzardgz/rulesets`.
+///
+/// Uses [`dirs::cache_dir`], falling back to `<home>/.cache`, then `.cache`.
+///
+/// # Examples
+///
+/// ```
+/// use xzardgz::scanner::sast::rule::resolve::default_cache_root;
+///
+/// assert!(default_cache_root().ends_with("xzardgz/rulesets"));
+/// ```
+pub fn default_cache_root() -> PathBuf {
+    let base = dirs::cache_dir().unwrap_or_else(|| {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".cache")
+    });
+    base.join("xzardgz").join("rulesets")
+}
+
+/// Returns `true` when `s` is exactly one normal path component.
+fn is_safe_cache_key(s: &str) -> bool {
+    let mut comps = Path::new(s).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
 /// Load rules from a cached ruleset directory installed by `xzardgz ruleset sync`.
 ///
-/// Looks up the bundle manifest in the cache at
-/// `<cache_root>/<source_id>/<commit>/bundle_manifest.yaml`, verifies that
-/// the manifest's `allowed_by_policy` flag is set, then delegates to
-/// [`load_rules_from_dir`] to load and namespace the YAML rule files.
+/// Reads `<cache_root>/<source_id>/<commit>/bundle_manifest.yaml`, verifies
+/// the manifest's `allowed_by_policy` flag, then loads and namespaces the
+/// YAML rule files in that directory (the manifest file itself is skipped).
+/// The cache layout is read directly; this module does not depend on the
+/// ruleset client.
 ///
 /// # Arguments
 ///
 /// * `source_id` - The source identifier as it appears in the sources manifest.
 /// * `commit` - The commit SHA the cache entry was created for.
+/// * `cache_root` - Cache root; `None` uses [`default_cache_root`].
 ///
 /// # Returns
 ///
-/// An empty [`Vec`] with a [`tracing::warn!`] if no cache entry exists, or if
-/// the manifest's `allowed_by_policy` is `false`.
+/// A [`ResolveOutcome`]. When the bundle is absent, unreadable, denied by
+/// policy, or the key is unsafe, `rules` is empty and `skipped` holds one
+/// [`SkippedRuleset`] with the typed [`RulesetSkipReason`].
 ///
 /// # Errors
 ///
-/// Returns [`SastError::RuleRead`] if a found YAML file cannot be read from
-/// the cache directory.
+/// Returns [`SastError`] if a found YAML rule file cannot be read or parsed.
+///
+/// # Examples
+///
+/// ```
+/// use xzardgz::scanner::sast::rule::resolve::{load_cached_ruleset, RulesetSkipReason};
+///
+/// let dir = tempfile::tempdir().unwrap();
+/// let out = load_cached_ruleset("src", "abc", Some(dir.path())).unwrap();
+/// assert!(out.rules.is_empty());
+/// assert_eq!(out.skipped[0].reason, RulesetSkipReason::NotCached);
+/// ```
 pub fn load_cached_ruleset(
     source_id: &str,
     commit: &str,
-) -> Result<Vec<NamespacedRule>, SastError> {
-    if !crate::clients::rulesets::cache::is_cached(source_id, commit) {
-        warn!(
-            source_id = %source_id,
-            commit = %commit,
-            "no cached ruleset found; returning empty rule set"
-        );
-        return Ok(Vec::new());
+    cache_root: Option<&Path>,
+) -> Result<ResolveOutcome, SastError> {
+    let skip = |reason: RulesetSkipReason| -> ResolveOutcome {
+        let s = SkippedRuleset {
+            ruleset_id: source_id.to_string(),
+            reason,
+        };
+        let msg = format!("ruleset '{}' skipped: {}", s.ruleset_id, s.reason);
+        warn!(commit = %commit, "{msg}");
+        ResolveOutcome {
+            rules: Vec::new(),
+            skipped: vec![s],
+            shadowed: Vec::new(),
+            warnings: vec![msg],
+        }
+    };
+
+    if !is_safe_cache_key(source_id) || !is_safe_cache_key(commit) {
+        return Ok(skip(RulesetSkipReason::InvalidCacheKey));
     }
 
-    match crate::clients::rulesets::cache::read_cached_manifest(source_id, commit) {
-        None => {
-            warn!(
-                source_id = %source_id,
-                commit = %commit,
-                "cached bundle manifest is unreadable; returning empty rule set"
-            );
-            Ok(Vec::new())
-        }
-        Some(manifest) if !manifest.allowed_by_policy => {
-            warn!(
-                source_id = %source_id,
-                commit = %commit,
-                "cached ruleset is not allowed by policy; returning empty rule set"
-            );
-            Ok(Vec::new())
-        }
-        Some(_manifest) => {
-            let cache_dir = crate::clients::rulesets::cache::cache_path_for(source_id, commit);
-            load_rules_from_dir(&cache_dir, source_id)
-        }
+    let root = cache_root
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_cache_root);
+    let dir = root.join(source_id).join(commit);
+    let manifest_path = dir.join(BUNDLE_MANIFEST_FILE);
+
+    if !dir.is_dir() || !manifest_path.is_file() {
+        return Ok(skip(RulesetSkipReason::NotCached));
     }
+
+    let manifest: CachedManifestView = match std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|c| serde_yaml::from_str(&c).ok())
+    {
+        Some(m) => m,
+        None => return Ok(skip(RulesetSkipReason::ManifestUnreadable)),
+    };
+
+    if !manifest.allowed_by_policy {
+        return Ok(skip(RulesetSkipReason::NotAllowedByPolicy {
+            license_class: manifest
+                .license_class
+                .unwrap_or_else(|| "Unknown".to_string()),
+        }));
+    }
+
+    let rules = load_rules_from_dir(&dir, source_id)?;
+    Ok(ResolveOutcome {
+        rules,
+        skipped: Vec::new(),
+        shadowed: Vec::new(),
+        warnings: Vec::new(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -469,6 +918,11 @@ mod tests {
             formula: Formula::Leaf(Leaf::Pattern("$X".to_string())),
             fix: None,
         }
+    }
+
+    fn new_dir() -> TempDir {
+        // SAFETY: tempdir creation in tests; failure is unrecoverable test setup.
+        TempDir::new().expect("test: failed to create temp dir")
     }
 
     /// Write a minimal valid YAML rule file into `dir` with the given filename and rule id.
@@ -565,7 +1019,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // resolve_rules
+    // resolve_rules / resolve_rules_in
     // -----------------------------------------------------------------------
 
     #[test]
@@ -586,14 +1040,24 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_rules_in_empty_config_and_search_loads_builtins_without_warnings() {
+        let out = resolve_rules_in(&ResolveConfig::default(), &SearchPaths::default())
+            .expect("resolve must not fail");
+        assert!(out.rules.len() >= 25);
+        assert!(out.warnings.is_empty());
+        assert!(out.skipped.is_empty());
+    }
+
+    #[test]
     fn test_resolve_rules_namespacing_produces_distinct_ids_across_rulesets() {
         let config = ResolveConfig {
             cli_rulesets: vec!["builtin:crypto".to_string(), "builtin:security".to_string()],
             cli_ruleset_paths: vec![],
         };
-        let rules = resolve_rules(&config).expect("resolve_rules must not fail");
+        let out =
+            resolve_rules_in(&config, &SearchPaths::default()).expect("resolve must not fail");
         let mut seen: HashSet<String> = HashSet::new();
-        for r in &rules {
+        for r in &out.rules {
             assert!(
                 seen.insert(r.namespaced_id.clone()),
                 "duplicate namespaced_id detected: {}",
@@ -603,8 +1067,106 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_rules_in_same_base_id_in_two_rulesets_yields_two_namespaced_ids() {
+        let a = new_dir();
+        let b = new_dir();
+        write_rule_yaml(&a, "r.yaml", "shared-base-id");
+        write_rule_yaml(&b, "r.yaml", "shared-base-id");
+        let config = ResolveConfig {
+            cli_rulesets: vec![],
+            cli_ruleset_paths: vec![a.path().to_path_buf(), b.path().to_path_buf()],
+        };
+        let out = resolve_rules_in(&config, &SearchPaths::default()).expect("resolve");
+        let ids: Vec<&str> = out
+            .rules
+            .iter()
+            .filter(|r| r.rule.id == "shared-base-id")
+            .map(|r| r.namespaced_id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 2, "same level, different rulesets must coexist");
+        assert_ne!(ids[0], ids[1]);
+        assert!(ids.iter().all(|i| i.ends_with("::shared-base-id")));
+        assert!(out.shadowed.is_empty());
+    }
+
+    #[test]
+    fn test_search_path_precedence_higher_level_wins_for_same_rule_id() {
+        let level1 = new_dir();
+        let level2 = new_dir();
+        let level3 = new_dir();
+        write_rule_yaml(&level1, "r.yaml", "dup-rule");
+        write_rule_yaml(&level2, "r.yaml", "dup-rule");
+        write_rule_yaml(&level3, "r.yaml", "dup-rule");
+        let config = ResolveConfig {
+            cli_rulesets: vec![],
+            cli_ruleset_paths: vec![level1.path().to_path_buf()],
+        };
+        let search = SearchPaths {
+            env_dirs: vec![level2.path().to_path_buf()],
+            user_dir: Some(level3.path().to_path_buf()),
+        };
+        let out = resolve_rules_in(&config, &search).expect("resolve");
+
+        let dups: Vec<&NamespacedRule> = out
+            .rules
+            .iter()
+            .filter(|r| r.rule.id == "dup-rule")
+            .collect();
+        assert_eq!(dups.len(), 1, "duplicates must not be concatenated");
+        assert_eq!(dups[0].ruleset_id, level1.path().to_string_lossy());
+        let shadowed_l2 = format!("{}::dup-rule", level2.path().to_string_lossy());
+        let shadowed_l3 = format!("{}::dup-rule", level3.path().to_string_lossy());
+        assert!(out.shadowed.contains(&shadowed_l2));
+        assert!(out.shadowed.contains(&shadowed_l3));
+    }
+
+    #[test]
+    fn test_search_path_precedence_env_level_beats_user_level() {
+        let env_dir = new_dir();
+        let user_dir = new_dir();
+        write_rule_yaml(&env_dir, "r.yaml", "dup-rule");
+        write_rule_yaml(&user_dir, "r.yaml", "dup-rule");
+        let search = SearchPaths {
+            env_dirs: vec![env_dir.path().to_path_buf()],
+            user_dir: Some(user_dir.path().to_path_buf()),
+        };
+        let out = resolve_rules_in(&ResolveConfig::default(), &search).expect("resolve");
+        let dups: Vec<&NamespacedRule> = out
+            .rules
+            .iter()
+            .filter(|r| r.rule.id == "dup-rule")
+            .collect();
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].ruleset_id, env_dir.path().to_string_lossy());
+    }
+
+    #[test]
+    fn test_search_path_precedence_external_rule_shadows_builtin_with_same_id() {
+        let builtin = load_builtin_ruleset("builtin:crypto").expect("builtin");
+        let builtin_id = builtin[0].rule.id.clone();
+        let dir = new_dir();
+        write_rule_yaml(&dir, "r.yaml", &builtin_id);
+        let config = ResolveConfig {
+            cli_rulesets: vec![],
+            cli_ruleset_paths: vec![dir.path().to_path_buf()],
+        };
+        let out = resolve_rules_in(&config, &SearchPaths::default()).expect("resolve");
+        let same: Vec<&NamespacedRule> = out
+            .rules
+            .iter()
+            .filter(|r| r.rule.id == builtin_id)
+            .collect();
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].ruleset_id, dir.path().to_string_lossy());
+        assert!(
+            out.shadowed
+                .contains(&format!("builtin:crypto::{builtin_id}"))
+        );
+    }
+
+    #[test]
     fn test_search_path_precedence_cli_ruleset_path_takes_priority() {
-        let dir = TempDir::new().expect("test: failed to create temp dir");
+        let dir = new_dir();
         write_rule_yaml(&dir, "priority_rule.yaml", "priority-test-rule");
 
         let expected_ruleset_id = dir.path().to_string_lossy().into_owned();
@@ -612,8 +1174,9 @@ mod tests {
             cli_rulesets: vec![],
             cli_ruleset_paths: vec![dir.path().to_path_buf()],
         };
-        let rules = resolve_rules(&config).expect("resolve_rules must not fail");
-        let nr = rules
+        let out = resolve_rules_in(&config, &SearchPaths::default()).expect("resolve");
+        let nr = out
+            .rules
             .iter()
             .find(|r| r.rule.id == "priority-test-rule")
             .expect("SAFETY: we just wrote this rule; it must appear in results");
@@ -622,36 +1185,222 @@ mod tests {
             nr.namespaced_id,
             format!("{}::priority-test-rule", expected_ruleset_id)
         );
+        // Rules from the highest level are listed first.
+        assert_eq!(out.rules[0].rule.id, "priority-test-rule");
     }
 
     #[test]
-    fn test_missing_ruleset_path_does_not_fail_run() {
+    fn test_resolve_rules_in_user_dir_rules_suppress_builtin_fallback() {
+        let user = new_dir();
+        write_rule_yaml(&user, "r.yaml", "only-user-rule");
+        let search = SearchPaths {
+            env_dirs: vec![],
+            user_dir: Some(user.path().to_path_buf()),
+        };
+        let out = resolve_rules_in(&ResolveConfig::default(), &search).expect("resolve");
+        assert_eq!(out.rules.len(), 1);
+        assert_eq!(out.rules[0].rule.id, "only-user-rule");
+    }
+
+    #[test]
+    fn test_resolve_rules_in_missing_user_dir_is_silent_and_loads_builtins() {
+        let search = SearchPaths {
+            env_dirs: vec![],
+            user_dir: Some(PathBuf::from("/nonexistent/xzardgz/user/rulesets")),
+        };
+        let out = resolve_rules_in(&ResolveConfig::default(), &search).expect("resolve");
+        assert!(out.warnings.is_empty());
+        assert!(out.rules.len() >= 25);
+    }
+
+    #[test]
+    fn test_missing_ruleset_path_warns_and_falls_back_to_builtin() {
+        let missing = "/nonexistent/xzardgz/ruleset/path";
+        let config = ResolveConfig {
+            cli_rulesets: vec![missing.to_string()],
+            cli_ruleset_paths: vec![],
+        };
+        let out = resolve_rules_in(&config, &SearchPaths::default()).expect("must not fail");
+        assert!(
+            out.warnings.iter().any(|w| w.contains(missing)),
+            "expected a warning naming the missing path: {:?}",
+            out.warnings
+        );
+        assert!(out.warnings.iter().any(|w| w.contains("falling back")));
+        assert_eq!(
+            out.skipped,
+            vec![SkippedRuleset {
+                ruleset_id: missing.to_string(),
+                reason: RulesetSkipReason::PathMissing(PathBuf::from(missing)),
+            }]
+        );
+        assert!(out.rules.len() >= 25, "builtin rules must be loaded");
+        assert!(
+            out.rules
+                .iter()
+                .all(|r| r.ruleset_id.starts_with("builtin:"))
+        );
+    }
+
+    #[test]
+    fn test_missing_cli_ruleset_path_warns_and_keeps_builtin_rules() {
         let config = ResolveConfig {
             cli_rulesets: vec![],
-            cli_ruleset_paths: vec![PathBuf::from("/nonexistent/xzardgz/ruleset/path")],
+            cli_ruleset_paths: vec![PathBuf::from("/nonexistent/xzardgz/ruleset/dir")],
         };
-        let result = resolve_rules(&config);
-        assert!(
-            result.is_ok(),
-            "resolve_rules must not fail for a missing cli_ruleset_path: {result:?}"
-        );
+        let out = resolve_rules_in(&config, &SearchPaths::default()).expect("must not fail");
+        assert_eq!(out.skipped.len(), 1);
+        assert!(!out.warnings.is_empty());
+        assert!(out.rules.len() >= 25);
+    }
+
+    #[test]
+    fn test_resolve_rules_in_unknown_builtin_id_is_skipped_with_typed_reason() {
+        let config = ResolveConfig {
+            cli_rulesets: vec!["builtin:nope".to_string()],
+            cli_ruleset_paths: vec![],
+        };
+        let out = resolve_rules_in(&config, &SearchPaths::default()).expect("resolve");
+        assert_eq!(out.skipped[0].reason, RulesetSkipReason::UnknownBuiltin);
+        assert!(out.rules.len() >= 25);
+    }
+
+    #[test]
+    fn test_resolve_rules_in_valid_explicit_ruleset_does_not_fall_back() {
+        let config = ResolveConfig {
+            cli_rulesets: vec!["builtin:crypto".to_string()],
+            cli_ruleset_paths: vec![],
+        };
+        let out = resolve_rules_in(&config, &SearchPaths::default()).expect("resolve");
+        assert!(out.rules.iter().all(|r| r.ruleset_id == "builtin:crypto"));
+        assert!(out.warnings.is_empty());
+    }
+
+    #[test]
+    fn test_user_rulesets_dir_is_dot_config_under_home() {
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(
+                user_rulesets_dir(),
+                Some(home.join(".config").join("xzardgz").join("rulesets"))
+            );
+        }
+    }
+
+    #[test]
+    fn test_search_paths_from_environment_splits_env_var_into_dirs() {
+        let joined = std::env::join_paths(["/a/one", "/b/two"]).expect("join_paths");
+        temp_env::with_var("XZARDGZ_SAST_RULESET_PATHS", Some(joined), || {
+            let sp = SearchPaths::from_environment();
+            assert_eq!(
+                sp.env_dirs,
+                vec![PathBuf::from("/a/one"), PathBuf::from("/b/two")]
+            );
+        });
+    }
+
+    #[test]
+    fn test_search_paths_from_environment_without_env_var_has_no_env_dirs() {
+        temp_env::with_var("XZARDGZ_SAST_RULESET_PATHS", None::<&str>, || {
+            assert!(SearchPaths::from_environment().env_dirs.is_empty());
+        });
     }
 
     // -----------------------------------------------------------------------
     // load_cached_ruleset
     // -----------------------------------------------------------------------
 
+    /// Create `<root>/<source>/<commit>/` with a manifest and one rule file.
+    fn make_cache_entry(root: &Path, source: &str, commit: &str, manifest_yaml: &str) -> PathBuf {
+        let dir = root.join(source).join(commit);
+        // SAFETY: test setup in a tempdir; failure is a test bug.
+        std::fs::create_dir_all(&dir).expect("create cache dir");
+        std::fs::write(dir.join(BUNDLE_MANIFEST_FILE), manifest_yaml).expect("write manifest");
+        std::fs::write(
+            dir.join("rule.yaml"),
+            "rules:\n  - id: cached-rule\n    message: cached\n    languages:\n      - regex\n    severity: WARNING\n    pattern-regex: \"TODO\"\n",
+        )
+        .expect("write rule");
+        dir
+    }
+
+    const ALLOWED_MANIFEST: &str = "source_id: s\nresolved_commit: abc\ndeclared_license: MIT\nobserved_license: null\nlicense_class: Permissive\ncontent_digest: dead\nrule_count: 1\nfetched_at: now\nallowed_by_policy: true\nfuture_field: 7\n";
+
     #[test]
-    fn test_load_cached_ruleset_with_no_cache_returns_empty() {
-        // A commit SHA that is astronomically unlikely to exist in the system cache.
-        let result = load_cached_ruleset("test-source", "0000000000000000000000000000000000000000");
-        assert!(
-            result.is_ok(),
-            "load_cached_ruleset must return Ok when no cache is present"
+    fn test_load_cached_ruleset_with_no_cache_returns_not_cached_reason() {
+        let root = new_dir();
+        let out = load_cached_ruleset("test-source", "0000", Some(root.path())).expect("Ok");
+        assert!(out.rules.is_empty());
+        assert_eq!(out.skipped.len(), 1);
+        assert_eq!(out.skipped[0].reason, RulesetSkipReason::NotCached);
+        assert!(!out.warnings.is_empty());
+    }
+
+    #[test]
+    fn test_load_cached_ruleset_allowed_bundle_loads_rules_and_ignores_unknown_fields() {
+        let root = new_dir();
+        make_cache_entry(root.path(), "s", "abc", ALLOWED_MANIFEST);
+        let out = load_cached_ruleset("s", "abc", Some(root.path())).expect("Ok");
+        assert!(out.skipped.is_empty());
+        assert_eq!(out.rules.len(), 1);
+        assert_eq!(out.rules[0].namespaced_id, "s::cached-rule");
+    }
+
+    #[test]
+    fn test_load_cached_ruleset_denied_by_policy_returns_typed_reason() {
+        let root = new_dir();
+        let manifest = ALLOWED_MANIFEST
+            .replace("license_class: Permissive", "license_class: StrongCopyleft")
+            .replace("allowed_by_policy: true", "allowed_by_policy: false");
+        make_cache_entry(root.path(), "s", "abc", &manifest);
+        let out = load_cached_ruleset("s", "abc", Some(root.path())).expect("Ok");
+        assert!(out.rules.is_empty());
+        assert_eq!(
+            out.skipped[0].reason,
+            RulesetSkipReason::NotAllowedByPolicy {
+                license_class: "StrongCopyleft".to_string()
+            }
         );
-        assert!(
-            result.unwrap().is_empty(),
-            "load_cached_ruleset must return an empty vec when no cache is present"
+        assert!(out.warnings[0].contains("licence policy"));
+    }
+
+    #[test]
+    fn test_load_cached_ruleset_missing_policy_flag_fails_closed() {
+        let root = new_dir();
+        make_cache_entry(root.path(), "s", "abc", "source_id: s\n");
+        let out = load_cached_ruleset("s", "abc", Some(root.path())).expect("Ok");
+        assert!(out.rules.is_empty());
+        assert!(matches!(
+            out.skipped[0].reason,
+            RulesetSkipReason::NotAllowedByPolicy { .. }
+        ));
+    }
+
+    #[test]
+    fn test_load_cached_ruleset_unreadable_manifest_returns_typed_reason() {
+        let root = new_dir();
+        make_cache_entry(
+            root.path(),
+            "s",
+            "abc",
+            "allowed_by_policy: [not, a, bool]\n",
         );
+        let out = load_cached_ruleset("s", "abc", Some(root.path())).expect("Ok");
+        assert_eq!(out.skipped[0].reason, RulesetSkipReason::ManifestUnreadable);
+    }
+
+    #[test]
+    fn test_load_cached_ruleset_path_traversal_key_is_rejected() {
+        let root = new_dir();
+        let out = load_cached_ruleset("../escape", "abc", Some(root.path())).expect("Ok");
+        assert_eq!(out.skipped[0].reason, RulesetSkipReason::InvalidCacheKey);
+        let out = load_cached_ruleset("s", "a/b", Some(root.path())).expect("Ok");
+        assert_eq!(out.skipped[0].reason, RulesetSkipReason::InvalidCacheKey);
+        let out = load_cached_ruleset("", "abc", Some(root.path())).expect("Ok");
+        assert_eq!(out.skipped[0].reason, RulesetSkipReason::InvalidCacheKey);
+    }
+
+    #[test]
+    fn test_default_cache_root_ends_with_xzardgz_rulesets() {
+        assert!(default_cache_root().ends_with("xzardgz/rulesets"));
     }
 }

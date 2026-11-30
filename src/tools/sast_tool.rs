@@ -98,7 +98,8 @@ impl ToolExecutor for SastTool {
 
     /// Execute a SAST scan with the provided JSON parameters.
     ///
-    /// All user-visible errors (missing path, rule resolution failure, engine
+    /// All user-visible errors (missing path, path that is not an existing
+    /// directory, rule resolution failure, engine
     /// failure, scan failure, serialisation failure) are returned as
     /// `Ok(ToolResult::failure(...))` rather than propagated as `Err` so the
     /// agent loop can continue without crashing.
@@ -124,6 +125,15 @@ impl ToolExecutor for SastTool {
             Some(p) => p.to_string(),
             None => return Ok(ToolResult::failure("missing required param: path")),
         };
+
+        // 1b. The scan root must exist and be a directory; otherwise the engine
+        // would silently report zero findings for a typo'd path.
+        let root = Path::new(&path);
+        if !root.is_dir() {
+            return Ok(ToolResult::failure(format!(
+                "path does not exist or is not a directory: {path}"
+            )));
+        }
 
         // 2. Extract optional `rulesets`, defaulting to both embedded builtin sets.
         let rulesets: Vec<String> = params
@@ -189,7 +199,7 @@ impl ToolExecutor for SastTool {
         }
 
         // 12. Run the scan.
-        let mut report = match engine.scan(Path::new(&path)) {
+        let mut report = match engine.scan(root) {
             Ok(r) => r,
             Err(e) => return Ok(ToolResult::failure(format!("scan failed: {e}"))),
         };
@@ -301,8 +311,17 @@ mod tests {
     // execute
     // -----------------------------------------------------------------------
 
+    /// Writes a Rust file that the builtin `rust-md5-usage` rule matches.
+    fn write_md5_fixture(dir: &Path) {
+        std::fs::write(
+            dir.join("lib.rs"),
+            "pub fn digest(data: &[u8]) {\n    let h = md5::compute(data);\n    let _ = h;\n}\n",
+        )
+        .expect("fixture write must succeed");
+    }
+
     #[tokio::test]
-    async fn test_sast_tool_execute_with_valid_empty_path_returns_ok() {
+    async fn test_sast_tool_execute_with_empty_dir_returns_empty_json_array() {
         let dir = tempfile::tempdir().expect("tempdir creation failed");
         let params = json!({ "path": dir.path().to_str().unwrap() });
         let result = SastTool
@@ -314,24 +333,138 @@ mod tests {
             "scan of empty directory must succeed; got error: {:?}",
             result.error
         );
+        assert_eq!(result.output, "[]");
     }
 
     #[tokio::test]
-    async fn test_sast_tool_execute_with_invalid_path_returns_error() {
+    async fn test_sast_tool_execute_with_fixture_finding_returns_json_with_rule_id() {
+        let dir = tempfile::tempdir().expect("tempdir creation failed");
+        write_md5_fixture(dir.path());
+        let params = json!({
+            "path": dir.path().to_str().unwrap(),
+            "rulesets": ["builtin:crypto"],
+        });
+        let result = SastTool
+            .execute(params)
+            .await
+            .expect("execute must not propagate Err");
+        assert!(
+            result.error.is_none(),
+            "scan must succeed; got error: {:?}",
+            result.error
+        );
+        assert!(!result.output.is_empty(), "output must be non-empty");
+        let matches: Value =
+            serde_json::from_str(&result.output).expect("json output must be valid JSON");
+        let arr = matches.as_array().expect("json output must be an array");
+        assert!(!arr.is_empty(), "fixture must produce at least one match");
+        assert!(
+            arr.iter().any(|m| m["rule_id"]
+                .as_str()
+                .is_some_and(|id| id.contains("rust-md5-usage"))),
+            "output must contain the rust-md5-usage rule id; got: {}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sast_tool_execute_with_sarif_format_returns_valid_sarif_with_finding() {
+        let dir = tempfile::tempdir().expect("tempdir creation failed");
+        write_md5_fixture(dir.path());
+        let params = json!({
+            "path": dir.path().to_str().unwrap(),
+            "rulesets": ["builtin:crypto"],
+            "format": "sarif",
+        });
+        let result = SastTool
+            .execute(params)
+            .await
+            .expect("execute must not propagate Err");
+        assert!(result.error.is_none(), "error: {:?}", result.error);
+        let sarif: Value =
+            serde_json::from_str(&result.output).expect("sarif output must be valid JSON");
+        assert_eq!(sarif["version"], "2.1.0");
+        let results = sarif["runs"][0]["results"]
+            .as_array()
+            .expect("sarif runs[0].results must be an array");
+        assert!(
+            !results.is_empty(),
+            "sarif must contain the fixture finding"
+        );
+        assert!(
+            result.output.contains("rust-md5-usage"),
+            "sarif must reference the rule id"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sast_tool_execute_with_cyclonedx_format_returns_valid_bom() {
+        let dir = tempfile::tempdir().expect("tempdir creation failed");
+        write_md5_fixture(dir.path());
+        let params = json!({
+            "path": dir.path().to_str().unwrap(),
+            "rulesets": ["builtin:crypto"],
+            "format": "cyclonedx",
+        });
+        let result = SastTool
+            .execute(params)
+            .await
+            .expect("execute must not propagate Err");
+        assert!(result.error.is_none(), "error: {:?}", result.error);
+        let bom: Value =
+            serde_json::from_str(&result.output).expect("cyclonedx output must be valid JSON");
+        assert_eq!(bom["bomFormat"], "CycloneDX");
+        assert!(
+            result.output.contains("rust-md5-usage"),
+            "cyclonedx must reference the rule id"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sast_tool_execute_with_error_severity_threshold_drops_warning_findings() {
+        // rust-md5-usage is WARNING; an "error" threshold must filter it out.
+        let dir = tempfile::tempdir().expect("tempdir creation failed");
+        write_md5_fixture(dir.path());
+        let params = json!({
+            "path": dir.path().to_str().unwrap(),
+            "rulesets": ["builtin:crypto"],
+            "severity_threshold": "error",
+        });
+        let result = SastTool
+            .execute(params)
+            .await
+            .expect("execute must not propagate Err");
+        assert!(result.error.is_none(), "error: {:?}", result.error);
+        assert_eq!(result.output, "[]");
+    }
+
+    #[tokio::test]
+    async fn test_sast_tool_execute_with_nonexistent_path_returns_failure() {
         let params = json!({ "path": "/nonexistent/xzardgz/sast/path/that/does/not/exist/at/all" });
         let result = SastTool
             .execute(params)
             .await
             .expect("execute must not propagate Err");
-        // A non-existent path either produces a scan error or returns empty findings.
-        let is_error = result.error.is_some();
-        let is_empty_array = result.output == "[]";
         assert!(
-            is_error || is_empty_array,
-            "expected scan failure or empty findings for a non-existent path; \
-             got output={:?} error={:?}",
-            result.output,
-            result.error,
+            result.error.is_some(),
+            "a nonexistent path must produce ToolResult::failure; got output={:?}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sast_tool_execute_with_file_path_returns_failure() {
+        let dir = tempfile::tempdir().expect("tempdir creation failed");
+        write_md5_fixture(dir.path());
+        let file = dir.path().join("lib.rs");
+        let params = json!({ "path": file.to_str().unwrap() });
+        let result = SastTool
+            .execute(params)
+            .await
+            .expect("execute must not propagate Err");
+        assert!(
+            result.error.is_some(),
+            "a file path (not a directory) must produce ToolResult::failure"
         );
     }
 
@@ -346,19 +479,6 @@ mod tests {
             result.error.is_some(),
             "missing path param must produce a ToolResult::failure"
         );
-    }
-
-    /// Compile-time boundary check: this module must not import from `crate::clients`.
-    ///
-    /// Verified by running: `grep -n 'use crate::clients' src/tools/sast_tool.rs`
-    ///
-    /// Expected result: zero matches. The absence of any `use crate::clients`
-    /// line in this file is the invariant being tested.
-    #[test]
-    fn test_sast_tool_execute_does_not_import_from_clients() {
-        // Intentionally empty: this test documents and enforces a compile-time
-        // boundary. Any violation would be caught by code review using the
-        // grep command in the doc comment above.
     }
 
     // -----------------------------------------------------------------------

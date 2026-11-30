@@ -192,7 +192,28 @@ impl Config {
     /// | `XZARDGZ_OPENAI_MODEL`    | `openai.model`          |
     /// | `XZARDGZ_OLLAMA_HOST`     | `ollama.host`           |
     /// | `XZARDGZ_OLLAMA_MODEL`    | `ollama.model`          |
+    ///
+    /// SAST variables (an invalid value logs a warning and keeps the current
+    /// value; zero is rejected for every limit except `jobs`):
+    ///
+    /// | Variable                              | Target field                         |
+    /// |---------------------------------------|--------------------------------------|
+    /// | `XZARDGZ_SAST_MAX_FILE_BYTES`         | `sast.max_file_bytes`                |
+    /// | `XZARDGZ_SAST_RULE_TIMEOUT_MS`        | `sast.rule_timeout_ms`               |
+    /// | `XZARDGZ_SAST_MAX_MATCHES_PER_FILE`   | `sast.max_matches_per_file`          |
+    /// | `XZARDGZ_SAST_JOBS`                   | `sast.jobs` (0 = automatic)          |
+    /// | `XZARDGZ_SAST_RULESET_SOURCES_FILE`   | `sast.ruleset_sources_file`          |
+    /// | `XZARDGZ_SAST_SCAN_ENABLED`           | `sast_scan.enabled` (bool)           |
+    /// | `XZARDGZ_SAST_SCAN_RULESETS`          | `sast_scan.rulesets` (comma list)    |
+    /// | `XZARDGZ_SAST_SCAN_SEVERITY_THRESHOLD`| `sast_scan.severity_threshold`       |
+    /// | `XZARDGZ_SAST_SCAN_MAX_FINDINGS`      | `sast_scan.max_findings`             |
+    ///
+    /// `XZARDGZ_SAST_RULESET_PATHS` is read by the ruleset resolver, not here.
+    /// The severity threshold accepts `info|low|medium|high|critical|warning|error`
+    /// (case-insensitive) and is stored as `info`, `warning` or `error`.
     fn apply_env_overrides(&mut self) {
+        self.apply_sast_env_overrides();
+
         if let Ok(val) = std::env::var("XZARDGZ_PROVIDER") {
             self.provider.default = val;
         }
@@ -208,6 +229,76 @@ impl Config {
         if let Ok(val) = std::env::var("XZARDGZ_OLLAMA_MODEL") {
             self.ollama.model = val;
         }
+    }
+
+    /// Applies the `XZARDGZ_SAST_*` environment overrides.
+    ///
+    /// See [`Config::apply_env_overrides`] for the variable table. Invalid
+    /// values never panic: a warning is logged and the current value is kept.
+    fn apply_sast_env_overrides(&mut self) {
+        env_parse_nonzero("XZARDGZ_SAST_MAX_FILE_BYTES", &mut self.sast.max_file_bytes);
+        env_parse_nonzero(
+            "XZARDGZ_SAST_RULE_TIMEOUT_MS",
+            &mut self.sast.rule_timeout_ms,
+        );
+        env_parse_nonzero(
+            "XZARDGZ_SAST_MAX_MATCHES_PER_FILE",
+            &mut self.sast.max_matches_per_file,
+        );
+        if let Some(jobs) = env_parse::<usize>("XZARDGZ_SAST_JOBS") {
+            self.sast.jobs = jobs;
+        }
+        if let Some(raw) = env_string("XZARDGZ_SAST_RULESET_SOURCES_FILE") {
+            if raw.trim().is_empty() {
+                tracing::warn!(
+                    "ignoring empty XZARDGZ_SAST_RULESET_SOURCES_FILE; keeping current value"
+                );
+            } else {
+                self.sast.ruleset_sources_file = Some(std::path::PathBuf::from(raw));
+            }
+        }
+
+        if let Some(raw) = env_string("XZARDGZ_SAST_SCAN_ENABLED") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => self.sast_scan.enabled = true,
+                "false" | "0" | "no" | "off" => self.sast_scan.enabled = false,
+                _ => tracing::warn!(
+                    value = %raw,
+                    "invalid XZARDGZ_SAST_SCAN_ENABLED (expected true/false); keeping current value"
+                ),
+            }
+        }
+        if let Some(raw) = env_string("XZARDGZ_SAST_SCAN_RULESETS") {
+            let list: Vec<String> = raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if list.is_empty() {
+                tracing::warn!(
+                    "XZARDGZ_SAST_SCAN_RULESETS contains no ruleset ids; keeping current value"
+                );
+            } else {
+                self.sast_scan.rulesets = list;
+            }
+        }
+        if let Some(raw) = env_string("XZARDGZ_SAST_SCAN_SEVERITY_THRESHOLD") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "info" | "low" => self.sast_scan.severity_threshold = "info".to_string(),
+                "warning" | "medium" => self.sast_scan.severity_threshold = "warning".to_string(),
+                "error" | "high" | "critical" => {
+                    self.sast_scan.severity_threshold = "error".to_string()
+                }
+                _ => tracing::warn!(
+                    value = %raw,
+                    "invalid XZARDGZ_SAST_SCAN_SEVERITY_THRESHOLD; keeping current value"
+                ),
+            }
+        }
+        env_parse_nonzero(
+            "XZARDGZ_SAST_SCAN_MAX_FINDINGS",
+            &mut self.sast_scan.max_findings,
+        );
     }
 
     /// Validates the configuration and returns an error for any invalid value.
@@ -303,6 +394,57 @@ impl Config {
         }
         if let Some(val) = overrides.min_context_tokens {
             self.model_selection.min_context_tokens = val;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Environment helpers
+// ---------------------------------------------------------------------------
+
+/// Read an environment variable as a string, treating non-Unicode as unset
+/// (with a warning).
+fn env_string(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(v) => Some(v),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            tracing::warn!(
+                variable = name,
+                "environment variable is not valid Unicode; ignoring"
+            );
+            None
+        }
+    }
+}
+
+/// Parse an environment variable into `T`, warning and returning `None` when
+/// the value does not parse.
+fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
+    let raw = env_string(name)?;
+    match raw.trim().parse::<T>() {
+        Ok(v) => Some(v),
+        Err(_) => {
+            tracing::warn!(variable = name, value = %raw, "invalid value; keeping current setting");
+            None
+        }
+    }
+}
+
+/// Like [`env_parse`] but also rejects the default (zero) value, writing a
+/// valid result into `target`.
+fn env_parse_nonzero<T>(name: &str, target: &mut T)
+where
+    T: std::str::FromStr + Default + PartialEq,
+{
+    if let Some(v) = env_parse::<T>(name) {
+        if v == T::default() {
+            tracing::warn!(
+                variable = name,
+                "value must be greater than zero; keeping current setting"
+            );
+        } else {
+            *target = v;
         }
     }
 }
@@ -880,9 +1022,11 @@ pub struct SecurityReviewConfig {
     /// Whether to run the SAST engine as a deterministic pre-pass before the AI
     /// completion call.
     ///
-    /// When `true`, the engine scans the workspace root with `sast_rulesets` and
-    /// folds any matches into the signal list as additional `ScoringSignal`
-    /// contributions before the AI leg runs.
+    /// When `true`, the engine (configured from the top-level `sast:` block)
+    /// scans the workspace repository with `sast_rulesets`. Each match becomes
+    /// a finding that is scored with its SAST signals and reported alongside
+    /// the AI findings. When `ai_analysis_enabled` is also `false`, the AI
+    /// session is skipped entirely (SAST-only mode, no provider call).
     /// Default: `false`.
     #[serde(default)]
     pub sast_enabled: bool,
@@ -1735,5 +1879,212 @@ mod tests {
             rulesets.contains(&"builtin:security".to_string()),
             "sast_scan.rulesets must include builtin:security"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // SAST environment overrides and round trip
+    // -----------------------------------------------------------------------
+
+    /// All XZARDGZ_SAST_* variables handled by `apply_sast_env_overrides`.
+    const SAST_ENV_VARS: [&str; 9] = [
+        "XZARDGZ_SAST_MAX_FILE_BYTES",
+        "XZARDGZ_SAST_RULE_TIMEOUT_MS",
+        "XZARDGZ_SAST_MAX_MATCHES_PER_FILE",
+        "XZARDGZ_SAST_JOBS",
+        "XZARDGZ_SAST_RULESET_SOURCES_FILE",
+        "XZARDGZ_SAST_SCAN_ENABLED",
+        "XZARDGZ_SAST_SCAN_RULESETS",
+        "XZARDGZ_SAST_SCAN_SEVERITY_THRESHOLD",
+        "XZARDGZ_SAST_SCAN_MAX_FINDINGS",
+    ];
+
+    /// Run `f` with the given SAST variables set and all others unset.
+    /// `temp_env` serialises environment mutation across tests.
+    fn with_sast_env<R>(set: &[(&str, &str)], f: impl FnOnce() -> R) -> R {
+        let vars: Vec<(&str, Option<&str>)> = SAST_ENV_VARS
+            .iter()
+            .map(|name| {
+                let v = set.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
+                (*name, v)
+            })
+            .collect();
+        temp_env::with_vars(vars, f)
+    }
+
+    #[test]
+    fn test_apply_env_overrides_sast_engine_vars_override_values() {
+        with_sast_env(
+            &[
+                ("XZARDGZ_SAST_MAX_FILE_BYTES", "1234"),
+                ("XZARDGZ_SAST_RULE_TIMEOUT_MS", "77"),
+                ("XZARDGZ_SAST_MAX_MATCHES_PER_FILE", "9"),
+                ("XZARDGZ_SAST_JOBS", "3"),
+                ("XZARDGZ_SAST_RULESET_SOURCES_FILE", "/tmp/sources.yaml"),
+            ],
+            || {
+                let mut cfg = Config::default();
+                cfg.apply_env_overrides();
+                assert_eq!(cfg.sast.max_file_bytes, 1234);
+                assert_eq!(cfg.sast.rule_timeout_ms, 77);
+                assert_eq!(cfg.sast.max_matches_per_file, 9);
+                assert_eq!(cfg.sast.jobs, 3);
+                assert_eq!(
+                    cfg.sast.ruleset_sources_file,
+                    Some(std::path::PathBuf::from("/tmp/sources.yaml"))
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn test_apply_env_overrides_sast_scan_vars_override_values() {
+        with_sast_env(
+            &[
+                ("XZARDGZ_SAST_SCAN_ENABLED", "false"),
+                (
+                    "XZARDGZ_SAST_SCAN_RULESETS",
+                    " builtin:crypto , /opt/rules ,,",
+                ),
+                ("XZARDGZ_SAST_SCAN_SEVERITY_THRESHOLD", "ERROR"),
+                ("XZARDGZ_SAST_SCAN_MAX_FINDINGS", "42"),
+            ],
+            || {
+                let mut cfg = Config::default();
+                cfg.sast_scan.enabled = true;
+                cfg.apply_env_overrides();
+                assert!(!cfg.sast_scan.enabled);
+                assert_eq!(
+                    cfg.sast_scan.rulesets,
+                    vec!["builtin:crypto".to_string(), "/opt/rules".to_string()]
+                );
+                assert_eq!(cfg.sast_scan.severity_threshold, "error");
+                assert_eq!(cfg.sast_scan.max_findings, 42);
+            },
+        );
+    }
+
+    #[test]
+    fn test_apply_env_overrides_sast_scan_severity_plan_levels_are_normalised() {
+        for (given, want) in [
+            ("low", "info"),
+            ("medium", "warning"),
+            ("high", "error"),
+            ("critical", "error"),
+        ] {
+            with_sast_env(&[("XZARDGZ_SAST_SCAN_SEVERITY_THRESHOLD", given)], || {
+                let mut cfg = Config::default();
+                cfg.apply_env_overrides();
+                assert_eq!(cfg.sast_scan.severity_threshold, want);
+            });
+        }
+    }
+
+    #[test]
+    fn test_apply_env_overrides_sast_invalid_values_keep_current_values() {
+        with_sast_env(
+            &[
+                ("XZARDGZ_SAST_MAX_FILE_BYTES", "not-a-number"),
+                ("XZARDGZ_SAST_RULE_TIMEOUT_MS", "0"),
+                ("XZARDGZ_SAST_MAX_MATCHES_PER_FILE", "-4"),
+                ("XZARDGZ_SAST_JOBS", "many"),
+                ("XZARDGZ_SAST_RULESET_SOURCES_FILE", "  "),
+                ("XZARDGZ_SAST_SCAN_ENABLED", "maybe"),
+                ("XZARDGZ_SAST_SCAN_RULESETS", " , ,"),
+                ("XZARDGZ_SAST_SCAN_SEVERITY_THRESHOLD", "catastrophic"),
+                ("XZARDGZ_SAST_SCAN_MAX_FINDINGS", "0"),
+            ],
+            || {
+                let before = Config::default();
+                let mut cfg = Config::default();
+                cfg.apply_env_overrides();
+                assert_eq!(cfg.sast.max_file_bytes, before.sast.max_file_bytes);
+                assert_eq!(cfg.sast.rule_timeout_ms, before.sast.rule_timeout_ms);
+                assert_eq!(
+                    cfg.sast.max_matches_per_file,
+                    before.sast.max_matches_per_file
+                );
+                assert_eq!(cfg.sast.jobs, before.sast.jobs);
+                assert!(cfg.sast.ruleset_sources_file.is_none());
+                assert_eq!(cfg.sast_scan.enabled, before.sast_scan.enabled);
+                assert_eq!(cfg.sast_scan.rulesets, before.sast_scan.rulesets);
+                assert_eq!(
+                    cfg.sast_scan.severity_threshold,
+                    before.sast_scan.severity_threshold
+                );
+                assert_eq!(cfg.sast_scan.max_findings, before.sast_scan.max_findings);
+            },
+        );
+    }
+
+    #[test]
+    fn test_apply_env_overrides_sast_scan_enabled_accepts_truthy_spellings() {
+        for raw in ["true", "1", "YES", "On"] {
+            with_sast_env(&[("XZARDGZ_SAST_SCAN_ENABLED", raw)], || {
+                let mut cfg = Config::default();
+                cfg.sast_scan.enabled = false;
+                cfg.apply_env_overrides();
+                assert!(cfg.sast_scan.enabled, "{raw} must enable");
+            });
+        }
+    }
+
+    #[test]
+    fn test_apply_env_overrides_sast_unset_vars_leave_defaults() {
+        with_sast_env(&[], || {
+            let mut cfg = Config::default();
+            cfg.apply_env_overrides();
+            assert_eq!(cfg.sast.max_file_bytes, 5_242_880);
+            assert_eq!(
+                cfg.sast_scan.max_findings,
+                Config::default().sast_scan.max_findings
+            );
+        });
+    }
+
+    #[test]
+    fn test_config_sast_blocks_round_trip_through_yaml() {
+        let mut cfg = Config::default();
+        cfg.sast.max_file_bytes = 1_000_000;
+        cfg.sast.rule_timeout_ms = 1_500;
+        cfg.sast.max_matches_per_file = 7;
+        cfg.sast.jobs = 4;
+        cfg.sast.ruleset_sources_file = Some(std::path::PathBuf::from("/etc/xzardgz/sources.yaml"));
+        cfg.sast_scan.enabled = !cfg.sast_scan.enabled;
+        cfg.sast_scan.rulesets = vec!["builtin:crypto".to_string(), "/opt/rules".to_string()];
+        cfg.sast_scan.severity_threshold = "error".to_string();
+        cfg.sast_scan.max_findings = 12;
+        cfg.sast_scan.report_formats = vec!["sarif".to_string(), "json".to_string()];
+        cfg.sast_scan.ai_analysis_enabled = true;
+        cfg.sast_scan.ai_confidence_weight = 0.25;
+        cfg.sast_scan.confidence_threshold = 0.75;
+
+        let yaml = serde_yaml::to_string(&cfg).expect("config must serialise");
+        let back: Config = serde_yaml::from_str(&yaml).expect("config must deserialise");
+
+        assert_eq!(back.sast.max_file_bytes, cfg.sast.max_file_bytes);
+        assert_eq!(back.sast.rule_timeout_ms, cfg.sast.rule_timeout_ms);
+        assert_eq!(
+            back.sast.max_matches_per_file,
+            cfg.sast.max_matches_per_file
+        );
+        assert_eq!(back.sast.jobs, cfg.sast.jobs);
+        assert_eq!(
+            back.sast.ruleset_sources_file,
+            cfg.sast.ruleset_sources_file
+        );
+        assert_eq!(back.sast_scan.enabled, cfg.sast_scan.enabled);
+        assert_eq!(back.sast_scan.rulesets, cfg.sast_scan.rulesets);
+        assert_eq!(
+            back.sast_scan.severity_threshold,
+            cfg.sast_scan.severity_threshold
+        );
+        assert_eq!(back.sast_scan.max_findings, cfg.sast_scan.max_findings);
+        assert_eq!(back.sast_scan.report_formats, cfg.sast_scan.report_formats);
+        assert_eq!(
+            back.sast_scan.ai_analysis_enabled,
+            cfg.sast_scan.ai_analysis_enabled
+        );
+        assert!((back.sast_scan.ai_confidence_weight - 0.25).abs() < f64::EPSILON);
+        assert!((back.sast_scan.confidence_threshold - 0.75).abs() < f64::EPSILON);
     }
 }

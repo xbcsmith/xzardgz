@@ -6,7 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::clients::rulesets::license::{self, LicenseClass};
+use crate::clients::rulesets::error::AcquisitionError;
+use crate::clients::rulesets::license::{self, LicenseClass, LicenseDivergence};
+use crate::clients::rulesets::sources::is_full_sha;
 
 /// Persistent record written to the cache after every successful ruleset fetch.
 ///
@@ -37,7 +39,8 @@ pub struct BundleManifest {
     /// Identifier of the source as it appears in the sources manifest.
     pub source_id: String,
 
-    /// Resolved git commit SHA (40-char hex), or `None` for path/URL sources.
+    /// Resolved pin: the 40-char git commit SHA for git sources, the 64-char
+    /// SHA-256 content digest for url sources, `None` only for path sources.
     pub resolved_commit: Option<String>,
 
     /// Licence declared in the source entry (`metadata.license` field).
@@ -61,6 +64,24 @@ pub struct BundleManifest {
 
     /// Whether the default licence policy allows this source to load.
     pub allowed_by_policy: bool,
+
+    /// Acquisition mode that produced this bundle (`"git"` or `"url"`).
+    ///
+    /// Additive field. When present, [`BundleManifest::validate_pinned`]
+    /// enforces the matching pin format. Absent in manifests written by
+    /// earlier versions and for path sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+
+    /// Distinct `metadata.license` values sampled from rule files (at most
+    /// 50 files are sampled). Additive field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_licenses: Vec<String>,
+
+    /// Set when the declared and observed licence classes differ. Additive
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_divergence: Option<LicenseDivergence>,
 }
 
 impl BundleManifest {
@@ -132,6 +153,129 @@ impl BundleManifest {
             rule_count,
             fetched_at: fetched_at.into(),
             allowed_by_policy,
+            source_kind: None,
+            rule_licenses: Vec::new(),
+            license_divergence: None,
+        }
+    }
+
+    /// Constructs a `BundleManifest` whose class depends **only** on what was
+    /// observed in the fetched content.
+    ///
+    /// Unlike [`BundleManifest::new`], the declared licence is recorded but
+    /// never used for classification: with no observed licence the class is
+    /// `Unknown` and the bundle is denied. This is the constructor the sync
+    /// pipeline uses, because trusting a manifest-declared licence would
+    /// allow licence laundering.
+    ///
+    /// # Arguments
+    ///
+    /// * `source_id`        - Source identifier from the manifest.
+    /// * `source_kind`      - `"git"` or `"url"`.
+    /// * `resolved_commit`  - Pin (40-hex git SHA, or 64-hex digest for url).
+    /// * `declared_license` - Licence declared in the sources manifest.
+    /// * `observed_license` - Licence observed in the fetched content.
+    /// * `content_digest`   - SHA-256 hex digest of the content tree.
+    /// * `rule_count`       - Number of rules found.
+    /// * `fetched_at`       - ISO-8601 UTC timestamp.
+    ///
+    /// # Returns
+    ///
+    /// A manifest with `license_divergence` populated when the declared and
+    /// observed classes differ.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xzardgz::clients::rulesets::license::LicenseClass;
+    /// use xzardgz::clients::rulesets::manifest::BundleManifest;
+    ///
+    /// // Declared MIT but nothing observed: denied, with a divergence record.
+    /// let m = BundleManifest::verified(
+    ///     "s", "git", Some("a".repeat(40)), Some("MIT".into()), None,
+    ///     "digest", 3, "2024-01-01T00:00:00Z",
+    /// );
+    /// assert_eq!(m.license_class, LicenseClass::Unknown);
+    /// assert!(!m.allowed_by_policy);
+    /// assert!(m.license_divergence.is_some());
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    pub fn verified(
+        source_id: impl Into<String>,
+        source_kind: &str,
+        resolved_commit: Option<String>,
+        declared_license: Option<String>,
+        observed_license: Option<String>,
+        content_digest: impl Into<String>,
+        rule_count: usize,
+        fetched_at: impl Into<String>,
+    ) -> Self {
+        let license_class = observed_license
+            .as_deref()
+            .map_or(LicenseClass::Unknown, license::classify_license);
+        let license_divergence =
+            LicenseDivergence::detect(declared_license.as_deref(), observed_license.as_deref());
+        BundleManifest {
+            source_id: source_id.into(),
+            resolved_commit,
+            declared_license,
+            observed_license,
+            license_class,
+            content_digest: content_digest.into(),
+            rule_count,
+            fetched_at: fetched_at.into(),
+            allowed_by_policy: license_class.is_allowed_by_default_policy(),
+            source_kind: Some(source_kind.to_string()),
+            rule_licenses: Vec::new(),
+            license_divergence,
+        }
+    }
+
+    /// Verify that the recorded pin has the format required by the source kind.
+    ///
+    /// * `git` requires a 40-character hex SHA.
+    /// * `url` requires a 64-character hex SHA-256 digest.
+    /// * any other kind (or none, as for path sources) imposes no pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AcquisitionError::InvalidConfig`] when the pin is missing or
+    /// malformed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xzardgz::clients::rulesets::manifest::BundleManifest;
+    ///
+    /// let ok = BundleManifest::verified(
+    ///     "s", "git", Some("a".repeat(40)), None, Some("MIT".into()),
+    ///     "d", 1, "2024-01-01T00:00:00Z",
+    /// );
+    /// assert!(ok.validate_pinned().is_ok());
+    ///
+    /// let bad = BundleManifest::verified(
+    ///     "s", "git", None, None, Some("MIT".into()), "d", 1, "2024-01-01T00:00:00Z",
+    /// );
+    /// assert!(bad.validate_pinned().is_err());
+    /// ```
+    pub fn validate_pinned(&self) -> Result<(), AcquisitionError> {
+        let want = match self.source_kind.as_deref() {
+            Some("git") => 40usize,
+            Some("url") => 64usize,
+            _ => return Ok(()),
+        };
+        let kind = self.source_kind.as_deref().unwrap_or("");
+        let pin = self.resolved_commit.as_deref().unwrap_or("");
+        let hex = pin.len() == want && pin.chars().all(|c| c.is_ascii_hexdigit());
+        if hex && (want != 40 || is_full_sha(pin)) {
+            Ok(())
+        } else {
+            Err(AcquisitionError::InvalidConfig {
+                source_id: self.source_id.clone(),
+                reason: format!(
+                    "{kind} bundle must record a {want}-character hex pin, got '{pin}'"
+                ),
+            })
         }
     }
 }
@@ -155,6 +299,9 @@ mod tests {
             rule_count: 42,
             fetched_at: "2024-01-01T00:00:00Z".to_string(),
             allowed_by_policy: true,
+            source_kind: None,
+            rule_licenses: Vec::new(),
+            license_divergence: None,
         }
     }
 
@@ -314,5 +461,123 @@ mod tests {
         let manifest = sample_manifest();
         let yaml = serde_yaml::to_string(&manifest).unwrap();
         assert!(yaml.contains("Permissive"));
+    }
+
+    // ------------------------------------------------------------------
+    // verified / validate_pinned / additive fields
+    // ------------------------------------------------------------------
+
+    fn verified_git(commit: Option<String>) -> BundleManifest {
+        BundleManifest::verified(
+            "src",
+            "git",
+            commit,
+            Some("MIT".to_string()),
+            Some("MIT".to_string()),
+            "digest",
+            4,
+            "2024-01-01T00:00:00Z",
+        )
+    }
+
+    #[test]
+    fn test_bundle_manifest_verified_without_observed_is_unknown_even_if_declared_mit() {
+        let m = BundleManifest::verified(
+            "src",
+            "git",
+            Some("a".repeat(40)),
+            Some("MIT".to_string()),
+            None,
+            "d",
+            1,
+            "2024-01-01T00:00:00Z",
+        );
+        assert_eq!(m.license_class, LicenseClass::Unknown);
+        assert!(!m.allowed_by_policy);
+        assert!(m.license_divergence.is_some());
+    }
+
+    #[test]
+    fn test_bundle_manifest_verified_matching_licences_has_no_divergence() {
+        let m = verified_git(Some("b".repeat(40)));
+        assert_eq!(m.license_class, LicenseClass::Permissive);
+        assert!(m.allowed_by_policy);
+        assert!(m.license_divergence.is_none());
+    }
+
+    #[test]
+    fn test_bundle_manifest_verified_divergent_licences_record_both() {
+        let m = BundleManifest::verified(
+            "src",
+            "git",
+            Some("c".repeat(40)),
+            Some("MIT".to_string()),
+            Some("AGPL-3.0".to_string()),
+            "d",
+            1,
+            "2024-01-01T00:00:00Z",
+        );
+        let d = m.license_divergence.expect("must diverge");
+        assert_eq!(d.declared_class, LicenseClass::Permissive);
+        assert_eq!(d.observed_class, LicenseClass::NetworkCopyleft);
+        assert!(!m.allowed_by_policy);
+    }
+
+    #[test]
+    fn test_validate_pinned_git_requires_40_hex() {
+        assert!(verified_git(Some("d".repeat(40))).validate_pinned().is_ok());
+        assert!(verified_git(None).validate_pinned().is_err());
+        assert!(
+            verified_git(Some("d".repeat(39)))
+                .validate_pinned()
+                .is_err()
+        );
+        assert!(
+            verified_git(Some("z".repeat(40)))
+                .validate_pinned()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_validate_pinned_url_requires_64_hex() {
+        let mut m = verified_git(Some("e".repeat(64)));
+        m.source_kind = Some("url".to_string());
+        assert!(m.validate_pinned().is_ok());
+        m.resolved_commit = Some("e".repeat(40));
+        assert!(m.validate_pinned().is_err());
+    }
+
+    #[test]
+    fn test_validate_pinned_path_source_allows_none() {
+        let mut m = verified_git(None);
+        m.source_kind = None;
+        assert!(m.validate_pinned().is_ok());
+    }
+
+    #[test]
+    fn test_bundle_manifest_old_yaml_without_additive_fields_still_parses() {
+        let yaml = "source_id: s\nresolved_commit: abc\ndeclared_license: MIT\nobserved_license: null\nlicense_class: Permissive\ncontent_digest: d\nrule_count: 1\nfetched_at: t\nallowed_by_policy: true\n";
+        let m: BundleManifest = serde_yaml::from_str(yaml).expect("old manifest must parse");
+        assert!(m.source_kind.is_none());
+        assert!(m.rule_licenses.is_empty());
+    }
+
+    #[test]
+    fn test_bundle_manifest_serialized_keeps_stable_field_names() {
+        let yaml = serde_yaml::to_string(&verified_git(Some("f".repeat(40)))).expect("ser");
+        for key in [
+            "source_id:",
+            "resolved_commit:",
+            "declared_license:",
+            "observed_license:",
+            "license_class:",
+            "content_digest:",
+            "rule_count:",
+            "allowed_by_policy:",
+            "fetched_at:",
+        ] {
+            assert!(yaml.contains(key), "missing stable field {key} in:\n{yaml}");
+        }
     }
 }

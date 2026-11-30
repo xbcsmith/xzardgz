@@ -14,6 +14,45 @@ use serde::{Deserialize, Serialize};
 
 use crate::reports::findings::PluginFinding;
 use crate::scanner::findings::FindingSeverity;
+use crate::scanner::sast::match_model::SastMatch;
+use crate::scanner::sast::rule::metadata::{Confidence, Severity};
+use crate::scanner::scoring::ScoringSignal;
+
+// ---------------------------------------------------------------------------
+// SastOrigin
+// ---------------------------------------------------------------------------
+
+/// Provenance and scoring signals of a finding that originated from the SAST
+/// pre-pass rather than from the AI session.
+///
+/// When present on a [`SecurityReviewFinding`], the finding is deterministic:
+/// its static confidence is folded from `signals` only (the severity heuristic
+/// used for AI-reported findings is not applied) and it is scored without an
+/// AI leg.
+///
+/// # Examples
+///
+/// ```
+/// use xzardgz::plugins::security_review::finding::SastOrigin;
+/// use xzardgz::scanner::scoring::ScoringSignal;
+///
+/// let origin = SastOrigin {
+///     rule_id: "rust-md5-usage".to_string(),
+///     signals: vec![ScoringSignal::Positive {
+///         label: "high-confidence sast match: rust-md5-usage".to_string(),
+///         weight: 0.3,
+///     }],
+/// };
+/// assert_eq!(origin.rule_id, "rust-md5-usage");
+/// assert_eq!(origin.signals.len(), 1);
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SastOrigin {
+    /// Identifier of the SAST rule that produced the finding.
+    pub rule_id: String,
+    /// Scoring signals derived from the originating `SastMatch`.
+    pub signals: Vec<ScoringSignal>,
+}
 
 // ---------------------------------------------------------------------------
 // SecurityReviewFinding
@@ -79,6 +118,10 @@ pub struct SecurityReviewFinding {
     pub sarif_rule_id: String,
     /// URI pointing to additional SARIF rule help documentation.
     pub sarif_help_uri: Option<String>,
+    /// Set when the finding came from the SAST pre-pass; `None` for findings
+    /// reported by the AI session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sast: Option<SastOrigin>,
 }
 
 impl SecurityReviewFinding {
@@ -158,7 +201,143 @@ impl SecurityReviewFinding {
             false_positive_notes: None,
             sarif_rule_id,
             sarif_help_uri: None,
+            sast: None,
         }
+    }
+
+    /// Converts a SAST match into a security review finding.
+    ///
+    /// The mapping is:
+    ///
+    /// | `SastMatch` field          | `SecurityReviewFinding` field                     |
+    /// |----------------------------|---------------------------------------------------|
+    /// | `rule_id`                  | `sarif_rule_id`, `sast.rule_id`, evidence prefix  |
+    /// | `message`                  | `evidence`, `impact`                              |
+    /// | `severity`                 | `severity` (Error = High, Warning = Medium, Info = Low) |
+    /// | `confidence`               | `confidence` (High 0.9, Medium 0.7, Low 0.5, Unknown 0.6) |
+    /// | `path`, `start.line`       | `file`, `line`                                    |
+    /// | `metadata.cwe` (first)     | `cwe`                                             |
+    /// | `metadata.owasp` (first)   | `owasp`                                           |
+    /// | `fix`                      | `remediation` (when present)                      |
+    ///
+    /// The category is always `"sast"`. `sast.signals` holds the scoring signal
+    /// from [`crate::plugins::sast_scan::scoring::signal_for_match`], so the
+    /// finding is scored by the same rules as the `sast_scan` plugin.
+    ///
+    /// # Arguments
+    ///
+    /// * `m` - The SAST match to convert.
+    ///
+    /// # Returns
+    ///
+    /// A finding with `sast` set.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// use std::path::PathBuf;
+    /// use xzardgz::plugins::security_review::finding::SecurityReviewFinding;
+    /// use xzardgz::scanner::findings::FindingSeverity;
+    /// use xzardgz::scanner::sast::match_model::{MatchSnippet, Position, SastMatch};
+    /// use xzardgz::scanner::sast::rule::metadata::{Confidence, RuleMetadata, Severity};
+    ///
+    /// let pos = Position { line: 7, col: 0, byte: 0 };
+    /// let m = SastMatch {
+    ///     rule_id: "rust-md5-usage".to_string(),
+    ///     ruleset_id: String::new(),
+    ///     message: "MD5 is broken".to_string(),
+    ///     severity: Severity::Warning,
+    ///     confidence: Confidence::High,
+    ///     path: PathBuf::from("src/lib.rs"),
+    ///     start: pos.clone(),
+    ///     end: pos,
+    ///     snippet: MatchSnippet {
+    ///         text: "md5::compute(x)".to_string(),
+    ///         context_before: vec![],
+    ///         context_after: vec![],
+    ///     },
+    ///     metavariables: BTreeMap::new(),
+    ///     metadata: RuleMetadata::default(),
+    ///     fingerprint: "fp".to_string(),
+    ///     fix: None,
+    /// };
+    /// let f = SecurityReviewFinding::from_sast_match(&m);
+    /// assert_eq!(f.category, "sast");
+    /// assert_eq!(f.severity, FindingSeverity::Medium);
+    /// assert_eq!(f.sarif_rule_id, "rust-md5-usage");
+    /// assert_eq!(f.file.as_deref(), Some("src/lib.rs"));
+    /// assert_eq!(f.line, Some(7));
+    /// assert!(f.sast.is_some());
+    /// ```
+    pub fn from_sast_match(m: &SastMatch) -> Self {
+        let severity = match m.severity {
+            Severity::Error => FindingSeverity::High,
+            Severity::Warning => FindingSeverity::Medium,
+            Severity::Info => FindingSeverity::Low,
+        };
+        let (confidence, confidence_label) = match m.confidence {
+            Confidence::High => (0.9, "high"),
+            Confidence::Medium => (0.7, "medium"),
+            Confidence::Low => (0.5, "low"),
+            Confidence::Unknown => (0.6, "unknown"),
+        };
+        // Collapse whitespace so multi-line YAML messages keep the Markdown
+        // report table intact.
+        let message = m.message.split_whitespace().collect::<Vec<_>>().join(" ");
+        let snippet = m
+            .snippet
+            .text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(120)
+            .collect::<String>();
+        let evidence = if snippet.is_empty() {
+            format!("SAST rule {}: {}", m.rule_id, message)
+        } else {
+            format!(
+                "SAST rule {}: {} (matched `{}`)",
+                m.rule_id, message, snippet
+            )
+        };
+        let remediation = match &m.fix {
+            Some(fix) if !fix.trim().is_empty() => {
+                format!("Apply the rule's suggested fix: {}", fix.trim())
+            }
+            _ => format!(
+                "Review the flagged code against rule {} and replace the insecure construct.",
+                m.rule_id
+            ),
+        };
+        let signals: Vec<ScoringSignal> = crate::plugins::sast_scan::scoring::signal_for_match(m)
+            .into_iter()
+            .collect();
+
+        let mut finding = Self::new(
+            "sast",
+            severity,
+            evidence,
+            format!("Deterministic SAST match (rule confidence: {confidence_label})"),
+            message,
+            remediation,
+            confidence,
+        )
+        .with_location(m.path.to_string_lossy().to_string(), Some(m.start.line));
+        finding.sarif_rule_id = m.rule_id.clone();
+        if let Some(cwe) = m.metadata.cwe.as_ref().and_then(|v| v.first()) {
+            finding = finding.with_cwe(cwe.clone());
+        }
+        if let Some(owasp) = m.metadata.owasp.as_ref().and_then(|v| v.first()) {
+            finding = finding.with_owasp(owasp.clone());
+        }
+        finding.sast = Some(SastOrigin {
+            rule_id: m.rule_id.clone(),
+            signals,
+        });
+        finding
     }
 
     /// Attaches a source file location to this finding.
@@ -681,7 +860,16 @@ impl crate::scanner::scoring::ScoringInput for SecurityReviewFinding {
     /// when the finding is `Critical` severity AND the category identifies a
     /// credential-exposure condition (contains `"secret"`, `"credential"`,
     /// `"hardcoded"`, `"api_key"`, or `"password"`).
+    ///
+    /// Findings that originated from the SAST pre-pass (`sast` is `Some`) are
+    /// deterministic: they emit only the signals derived from their
+    /// `SastMatch` (see [`SastOrigin::signals`]) and skip the severity
+    /// heuristic, which is calibrated for AI-reported findings.
     fn signals(&self) -> Vec<crate::scanner::scoring::ScoringSignal> {
+        if let Some(origin) = &self.sast {
+            return origin.signals.clone();
+        }
+
         let mut signals = Vec::new();
 
         signals.push(crate::scanner::scoring::ScoringSignal::Negative {
@@ -1283,5 +1471,129 @@ mod tests {
                 i - 1
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // from_sast_match / SastOrigin
+    // ------------------------------------------------------------------
+
+    fn make_sast_match(
+        severity: crate::scanner::sast::rule::metadata::Severity,
+        confidence: crate::scanner::sast::rule::metadata::Confidence,
+        cwe: Option<Vec<String>>,
+    ) -> crate::scanner::sast::match_model::SastMatch {
+        use crate::scanner::sast::match_model::{MatchSnippet, Position};
+        use crate::scanner::sast::rule::metadata::RuleMetadata;
+        let pos = Position {
+            line: 12,
+            col: 4,
+            byte: 100,
+        };
+        crate::scanner::sast::match_model::SastMatch {
+            rule_id: "rust-md5-usage".to_string(),
+            ruleset_id: String::new(),
+            message: "MD5 is\n broken.\n".to_string(),
+            severity,
+            confidence,
+            path: std::path::PathBuf::from("src/lib.rs"),
+            start: pos.clone(),
+            end: pos,
+            snippet: MatchSnippet {
+                text: "md5::compute(data)".to_string(),
+                context_before: vec![],
+                context_after: vec![],
+            },
+            metavariables: std::collections::BTreeMap::new(),
+            metadata: RuleMetadata {
+                cwe,
+                owasp: Some(vec!["A02:2021".to_string()]),
+                ..RuleMetadata::default()
+            },
+            fingerprint: "fp".to_string(),
+            fix: None,
+        }
+    }
+
+    #[test]
+    fn test_from_sast_match_maps_location_rule_id_cwe_and_message() {
+        use crate::scanner::sast::rule::metadata::{Confidence, Severity};
+        let m = make_sast_match(
+            Severity::Warning,
+            Confidence::High,
+            Some(vec!["CWE-327".to_string(), "CWE-328".to_string()]),
+        );
+        let f = SecurityReviewFinding::from_sast_match(&m);
+        assert_eq!(f.category, "sast");
+        assert_eq!(f.severity, FindingSeverity::Medium);
+        assert_eq!(f.sarif_rule_id, "rust-md5-usage");
+        assert_eq!(f.file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(f.line, Some(12));
+        assert_eq!(f.cwe.as_deref(), Some("CWE-327"));
+        assert_eq!(f.owasp.as_deref(), Some("A02:2021"));
+        assert!(f.evidence.contains("rust-md5-usage"));
+        assert!(f.evidence.contains("MD5 is broken."), "{}", f.evidence);
+        assert!(!f.evidence.contains('\n'));
+        assert_eq!(
+            f.sast.as_ref().map(|o| o.rule_id.as_str()),
+            Some("rust-md5-usage")
+        );
+    }
+
+    #[test]
+    fn test_from_sast_match_severity_mapping_error_high_info_low() {
+        use crate::scanner::sast::rule::metadata::{Confidence, Severity};
+        let err = SecurityReviewFinding::from_sast_match(&make_sast_match(
+            Severity::Error,
+            Confidence::Medium,
+            None,
+        ));
+        let info = SecurityReviewFinding::from_sast_match(&make_sast_match(
+            Severity::Info,
+            Confidence::Medium,
+            None,
+        ));
+        assert_eq!(err.severity, FindingSeverity::High);
+        assert_eq!(info.severity, FindingSeverity::Low);
+    }
+
+    #[test]
+    fn test_sast_finding_signals_use_only_sast_signals_not_severity_heuristic() {
+        use crate::scanner::sast::rule::metadata::{Confidence, Severity};
+        let high = SecurityReviewFinding::from_sast_match(&make_sast_match(
+            Severity::Warning,
+            Confidence::High,
+            None,
+        ));
+        let signals = high.signals();
+        assert_eq!(signals.len(), 1);
+        assert!(matches!(
+            signals[0],
+            crate::scanner::scoring::ScoringSignal::Positive { .. }
+        ));
+
+        let medium = SecurityReviewFinding::from_sast_match(&make_sast_match(
+            Severity::Warning,
+            Confidence::Medium,
+            None,
+        ));
+        assert!(medium.signals().is_empty(), "no severity Negative signal");
+    }
+
+    #[test]
+    fn test_sast_finding_with_cwe327_error_emits_absolute_violation() {
+        use crate::scanner::sast::rule::metadata::{Confidence, Severity};
+        let f = SecurityReviewFinding::from_sast_match(&make_sast_match(
+            Severity::Error,
+            Confidence::High,
+            Some(vec!["CWE-327".to_string()]),
+        ));
+        assert!(f.signals().iter().any(|s| s.is_absolute_violation()));
+    }
+
+    #[test]
+    fn test_ai_finding_has_no_sast_origin_and_keeps_severity_signal() {
+        let f = make_finding();
+        assert!(f.sast.is_none());
+        assert_eq!(f.signals().len(), 1);
     }
 }
