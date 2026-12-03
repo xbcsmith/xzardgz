@@ -62,7 +62,8 @@ pub struct CycloneDxVulnerability {
     /// BOM reference (same value as `id`; used for cross-BOM linking).
     #[serde(rename = "bom-ref")]
     pub bom_ref: String,
-    /// Unique vulnerability identifier of the form `"sast:<rule_id>:<fp8>"`.
+    /// Unique vulnerability identifier of the form
+    /// `"sast:<rule_id>:<fingerprint>"` (full fingerprint with `_<index>`).
     pub id: String,
     /// The scanning tool that produced this finding.
     pub source: CycloneDxSource,
@@ -85,6 +86,11 @@ pub struct CycloneDxVulnerability {
 // ---------------------------------------------------------------------------
 
 /// The vulnerability information source.
+///
+/// The CycloneDX 1.7 schema allows only `name` and `url` on a vulnerability
+/// source (`additionalProperties: false`), so the ruleset licence cannot be
+/// carried here; it is emitted as the `xzardgz:sast:license` property of the
+/// vulnerability instead.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CycloneDxSource {
     /// Display name of the source tool.
@@ -201,10 +207,26 @@ fn extract_cwes(cwe_strs: &[String]) -> Vec<u32> {
 
 /// Build the vulnerability `id` (and `bom_ref`) for a single SAST match.
 ///
-/// The format is `"sast:<rule_id>:<first_8_fingerprint_chars>"`.
+/// The format is `"sast:<rule_id>:<fingerprint>"` using the **full**
+/// fingerprint, including its `_<index>` suffix. The fingerprint is unique
+/// per match (path, rule, normalised text and per-file ordinal), so the id
+/// satisfies the CycloneDX requirement that every `bom-ref` is unique within
+/// the BOM, even for two identical matches of one rule in one file.
 fn vuln_id(m: &SastMatch) -> String {
-    let fp_prefix = &m.fingerprint[..8_usize.min(m.fingerprint.len())];
-    format!("sast:{}:{}", m.rule_id, fp_prefix)
+    format!("sast:{}:{}", m.rule_id, m.fingerprint)
+}
+
+/// Pick the URL describing where the rule came from.
+///
+/// Prefers `metadata.source-rule-url`; falls back to the first entry of
+/// `metadata.references`.
+fn rule_source_url(m: &SastMatch) -> Option<String> {
+    m.metadata.source_rule_url.clone().or_else(|| {
+        m.metadata
+            .references
+            .as_deref()
+            .and_then(|refs| refs.first().cloned())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -246,11 +268,7 @@ pub fn render_cyclonedx(report: &SastScanReport) -> CycloneDxBom {
         .map(|m| {
             let id = vuln_id(m);
 
-            let source_url = m
-                .metadata
-                .references
-                .as_deref()
-                .and_then(|refs| refs.first().cloned());
+            let source_url = rule_source_url(m);
 
             let source = CycloneDxSource {
                 name: "xzardgz-sast".to_string(),
@@ -387,6 +405,10 @@ mod tests {
                 owasp: Some(vec!["A02:2021".to_string()]),
                 references: None,
                 license: Some("Apache-2.0".to_string()),
+                source_rule_url: Some(
+                    "https://github.com/xbcsmith/xzardgz/blob/main/src/scanner/sast/rules/crypto/rust_weak_rsa_key.yaml"
+                        .to_string(),
+                ),
                 ..RuleMetadata::default()
             },
             fingerprint: "deadbeef_0".to_string(),
@@ -713,17 +735,18 @@ mod tests {
     // ID and bom_ref tests
     // -----------------------------------------------------------------------
 
-    /// The vulnerability `id` and `bom_ref` are both `"sast:<rule_id>:<fp8>"`.
+    /// The vulnerability `id` and `bom_ref` are both
+    /// `"sast:<rule_id>:<full fingerprint>"`.
     #[test]
-    fn test_render_cyclonedx_id_uses_first_eight_fingerprint_chars() {
+    fn test_render_cyclonedx_id_uses_full_fingerprint_with_index_suffix() {
         let report = one_match_report();
         let bom = render_cyclonedx(&report);
         let vuln = &bom.vulnerabilities[0];
-        assert_eq!(vuln.id, "sast:rust-weak-rsa-key:deadbeef");
+        assert_eq!(vuln.id, "sast:rust-weak-rsa-key:deadbeef_0");
         assert_eq!(vuln.bom_ref, vuln.id);
     }
 
-    /// When the fingerprint is shorter than 8 characters the entire string is used.
+    /// A short fingerprint is used in full.
     #[test]
     fn test_render_cyclonedx_id_handles_short_fingerprint() {
         let m = SastMatch {
@@ -766,7 +789,6 @@ mod tests {
             duration_ms: 0,
         };
         let bom = render_cyclonedx(&report);
-        // fingerprint = "abc_0" has 5 chars; 8.min(5) = 5
         assert_eq!(bom.vulnerabilities[0].id, "sast:r:abc_0");
     }
 
@@ -782,5 +804,117 @@ mod tests {
         let vuln = &bom.vulnerabilities[0];
         assert_eq!(vuln.affects.len(), 1);
         assert_eq!(vuln.affects[0].ref_field, "src/crypto.rs");
+    }
+
+    /// Build a minimal match with the given fingerprint and metadata.
+    fn simple_match(fingerprint: &str, metadata: RuleMetadata) -> SastMatch {
+        let pos = Position {
+            line: 1,
+            col: 0,
+            byte: 0,
+        };
+        SastMatch {
+            rule_id: "dup-rule".to_string(),
+            ruleset_id: String::new(),
+            message: "m".to_string(),
+            severity: Severity::Warning,
+            confidence: Confidence::Unknown,
+            path: PathBuf::from("src/a.rs"),
+            start: pos.clone(),
+            end: pos,
+            snippet: MatchSnippet {
+                text: "same()".to_string(),
+                context_before: vec![],
+                context_after: vec![],
+            },
+            metavariables: BTreeMap::new(),
+            metadata,
+            fingerprint: fingerprint.to_string(),
+            fix: None,
+        }
+    }
+
+    fn report_of(matches: Vec<SastMatch>) -> SastScanReport {
+        SastScanReport {
+            matches,
+            skipped_rules: vec![],
+            scanned_file_count: 1,
+            skipped_file_count: 0,
+            parse_error_count: 0,
+            truncated_rule_file_pairs: 0,
+            duration_ms: 0,
+        }
+    }
+
+    /// Two identical-snippet matches of one rule in one file differ only in
+    /// the fingerprint index suffix; ids and bom-refs must stay distinct.
+    #[test]
+    fn test_render_cyclonedx_identical_matches_have_distinct_ids_and_bom_refs() {
+        let hex = "ab".repeat(32);
+        let report = report_of(vec![
+            simple_match(&format!("{hex}_0"), RuleMetadata::default()),
+            simple_match(&format!("{hex}_1"), RuleMetadata::default()),
+        ]);
+        let bom = render_cyclonedx(&report);
+        assert_eq!(bom.vulnerabilities.len(), 2);
+        assert_ne!(bom.vulnerabilities[0].id, bom.vulnerabilities[1].id);
+        assert_ne!(
+            bom.vulnerabilities[0].bom_ref,
+            bom.vulnerabilities[1].bom_ref
+        );
+
+        let json = serde_json::to_value(&bom).expect("BOM must serialise");
+        let schema = load_cyclonedx_schema();
+        let validator = jsonschema::validator_for(&schema).expect("schema must compile");
+        let errors: Vec<_> = validator.iter_errors(&json).collect();
+        assert!(errors.is_empty(), "schema validation failed: {errors:?}");
+    }
+
+    /// `source.url` prefers `source-rule-url` over the first reference.
+    #[test]
+    fn test_render_cyclonedx_source_url_prefers_source_rule_url_over_references() {
+        let meta = RuleMetadata {
+            source_rule_url: Some("https://example.com/rule.yaml".to_string()),
+            references: Some(vec!["https://example.com/ref".to_string()]),
+            ..RuleMetadata::default()
+        };
+        let bom = render_cyclonedx(&report_of(vec![simple_match("f_0", meta)]));
+        let v = &bom.vulnerabilities[0];
+        assert_eq!(
+            v.source.url.as_deref(),
+            Some("https://example.com/rule.yaml")
+        );
+        assert_eq!(
+            v.ratings[0].source.url.as_deref(),
+            Some("https://example.com/rule.yaml")
+        );
+    }
+
+    /// Without `source-rule-url` the first reference is used.
+    #[test]
+    fn test_render_cyclonedx_source_url_falls_back_to_first_reference() {
+        let meta = RuleMetadata {
+            references: Some(vec![
+                "https://example.com/ref1".to_string(),
+                "https://example.com/ref2".to_string(),
+            ]),
+            ..RuleMetadata::default()
+        };
+        let bom = render_cyclonedx(&report_of(vec![simple_match("f_0", meta)]));
+        assert_eq!(
+            bom.vulnerabilities[0].source.url.as_deref(),
+            Some("https://example.com/ref1")
+        );
+    }
+
+    /// With neither a source URL nor references the `url` key is omitted.
+    #[test]
+    fn test_render_cyclonedx_source_url_absent_without_url_or_references() {
+        let bom = render_cyclonedx(&report_of(vec![simple_match(
+            "f_0",
+            RuleMetadata::default(),
+        )]));
+        let json = serde_json::to_value(&bom).expect("BOM must serialise");
+        assert!(json["vulnerabilities"][0]["source"].get("url").is_none());
     }
 }

@@ -52,6 +52,11 @@ Layout `<cache_dir>/xzardgz/rulesets/<source_id>/<resolved_commit>/` with
 `resolved_commit`; url bundles record their 64-hex content digest. A commit that
 is already cached is never fetched again.
 
+`src/scanner/sast/rule/resolve.rs` resolves synced source ids via
+`<cache_dir>/xzardgz/rulesets/<source_id>/latest.yaml` and skips
+`bundle_manifest.yaml` and `latest.yaml` when walking directories, enforcing
+`allowed_by_policy` without importing `src/clients/rulesets/`.
+
 ## CLI
 
 | Command               | Behaviour                                                     |

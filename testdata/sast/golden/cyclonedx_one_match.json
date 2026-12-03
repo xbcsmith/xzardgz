@@ -4,15 +4,17 @@
   "version": 1,
   "vulnerabilities": [
     {
-      "bom-ref": "sast:rust-weak-rsa-key:deadbeef",
-      "id": "sast:rust-weak-rsa-key:deadbeef",
+      "bom-ref": "sast:rust-weak-rsa-key:deadbeef_0",
+      "id": "sast:rust-weak-rsa-key:deadbeef_0",
       "source": {
-        "name": "xzardgz-sast"
+        "name": "xzardgz-sast",
+        "url": "https://github.com/xbcsmith/xzardgz/blob/main/src/scanner/sast/rules/crypto/rust_weak_rsa_key.yaml"
       },
       "ratings": [
         {
           "source": {
-            "name": "xzardgz-sast"
+            "name": "xzardgz-sast",
+            "url": "https://github.com/xbcsmith/xzardgz/blob/main/src/scanner/sast/rules/crypto/rust_weak_rsa_key.yaml"
           },
           "severity": "medium",
           "method": "other"

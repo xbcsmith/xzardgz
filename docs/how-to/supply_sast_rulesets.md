@@ -40,6 +40,9 @@ directory is skipped silently.
 ### What counts as a ruleset
 
 - A builtin id: `builtin:crypto` or `builtin:security`.
+- A synced ruleset id installed by `xzardgz ruleset sync <source_id>` (resolved
+  via `<cache_dir>/xzardgz/rulesets/<source_id>/latest.yaml` and gated by
+  `bundle_manifest.yaml` licence policy).
 - A directory of rule files. The directory is walked recursively and only files
   with the `.yaml` extension are read (`.yml` is ignored). Each directory is one
   ruleset whose id is the path you gave. Files must have a top-level `rules:`
@@ -49,11 +52,13 @@ directory is skipped silently.
   (ids must match `^[a-zA-Z0-9._-]+$`, so `/` is not allowed), is a hard error
   and fails the scan.
 
-At level 1, `--ruleset` takes builtin ids or directories and is repeatable.
-`--ruleset-path` takes directories only, is repeatable, and loads those
-directories in addition to the `--ruleset` entries. When no `--ruleset` flag is
-given, the `sast_scan.rulesets` configuration value is used instead, and it
-defaults to both builtin rulesets.
+At level 1, `--ruleset` takes builtin ids, synced source ids, or directories and
+is repeatable. `--ruleset-path` takes directories only, is repeatable, and loads
+those directories in addition to the `--ruleset` entries. When no `--ruleset`
+flag is given, the `sast_scan.rulesets` configuration value is used instead, and
+it defaults to both builtin rulesets. Any cached bundle directory whose
+`bundle_manifest.yaml` records `allowed_by_policy: false` is skipped with a
+warning and never loaded.
 
 ### Precedence and shadowing
 
@@ -239,12 +244,13 @@ command exits with an error after all sources were processed.
   skipped with a warning. `subdir` is not allowed.
 - `kind: oci` is declared but not implemented; sync skips it with a warning.
 
-## Step 5: Verify
+## Step 5: Verify and Scan
 
 ```bash
 xzardgz ruleset list
 xzardgz ruleset doctor
 xzardgz ruleset assess 0xdea
+xzardgz sast scan . --ruleset builtin:crypto --ruleset 0xdea
 ```
 
 - `list` shows installed bundles (id, pin, rule count, licence class, policy

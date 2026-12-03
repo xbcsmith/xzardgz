@@ -21,7 +21,8 @@ rules:
       technology:
         - rust
         - reqwest
-    pattern-either:
-      - pattern: $BUILDER.danger_accept_invalid_hostnames(true)
-      - pattern: ClientBuilder::new().danger_accept_invalid_hostnames(true)
-      - pattern: reqwest::ClientBuilder::new().danger_accept_invalid_hostnames(true)
+    patterns:
+      - pattern: $BUILDER.danger_accept_invalid_hostnames($FLAG)
+      - metavariable-regex:
+          metavariable: $FLAG
+          regex: '^true$'

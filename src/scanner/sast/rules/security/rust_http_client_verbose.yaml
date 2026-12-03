@@ -22,6 +22,10 @@ rules:
         - rust
         - reqwest
         - curl
-    pattern-either:
-      - pattern: $BUILDER.connection_verbose(true)
-      - pattern: $HANDLE.verbose(true)
+    patterns:
+      - pattern-either:
+          - pattern: $BUILDER.connection_verbose($FLAG)
+          - pattern: $HANDLE.verbose($FLAG)
+      - metavariable-regex:
+          metavariable: $FLAG
+          regex: '^true$'

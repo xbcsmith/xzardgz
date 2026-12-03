@@ -192,3 +192,80 @@ fn test_resync_after_new_commit_reports_changed_sha_and_updates_pointer() {
         second
     );
 }
+
+#[test]
+fn test_sync_then_resolve_loads_allowed_and_skips_denied() {
+    use xzardgz::scanner::sast::rule::resolve::{
+        ResolveConfig, RulesetSkipReason, SearchPaths, resolve_rules_in,
+    };
+
+    let work = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+
+    let allowed_repo = TestRepo::init(&work.path().join("allowed"), "main").expect("init");
+    allowed_repo
+        .commit(&[("LICENSE", MIT), ("rules/a.yaml", RULE)], "init")
+        .expect("commit");
+
+    let denied_rule = "rules:\n  - id: denied-r1\n    message: m\n    languages: [regex]\n    severity: WARNING\n    pattern-regex: TODO\n";
+    let denied_repo = TestRepo::init(&work.path().join("denied"), "main").expect("init");
+    denied_repo
+        .commit(
+            &[
+                ("LICENSE", "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3\n"),
+                ("rules/a.yaml", denied_rule),
+            ],
+            "init",
+        )
+        .expect("commit");
+
+    let opts = SyncOptions::new(cache.path().to_path_buf());
+    let ok_report = sync_entry(
+        "allowed-src",
+        &entry(&allowed_repo, "main"),
+        &fetcher(),
+        &opts,
+    );
+    assert!(ok_report.manifest().expect("synced").allowed_by_policy);
+
+    let mut denied_entry = entry(&denied_repo, "main");
+    denied_entry.license = Some("AGPL-3.0".to_string());
+    let denied_report = sync_entry("denied-src", &denied_entry, &fetcher(), &opts);
+    assert!(!denied_report.manifest().expect("synced").allowed_by_policy);
+
+    // 1. Resolving by synced source id via cache_root loads allowed and skips denied.
+    let cfg = ResolveConfig {
+        cli_rulesets: vec!["allowed-src".to_string(), "denied-src".to_string()],
+        cli_ruleset_paths: vec![],
+    };
+    let search = SearchPaths {
+        env_dirs: vec![],
+        user_dir: None,
+        cache_root: Some(cache.path().to_path_buf()),
+    };
+    let out = resolve_rules_in(&cfg, &search).expect("resolve");
+    assert_eq!(out.rules.len(), 2);
+    assert!(out.rules.iter().all(|r| r.ruleset_id == "allowed-src"));
+    assert_eq!(out.skipped.len(), 1);
+    assert_eq!(out.skipped[0].ruleset_id, "denied-src");
+    assert_eq!(
+        out.skipped[0].reason,
+        RulesetSkipReason::NotAllowedByPolicy {
+            license_class: "NetworkCopyleft".to_string(),
+        }
+    );
+
+    // 2. Passing the cache root as a ruleset path skips latest.yaml,
+    //    bundle_manifest.yaml, and the denied bundle directory.
+    let path_cfg = ResolveConfig {
+        cli_rulesets: vec![],
+        cli_ruleset_paths: vec![cache.path().to_path_buf()],
+    };
+    let path_out = resolve_rules_in(&path_cfg, &SearchPaths::default()).expect("resolve path");
+    assert!(path_out.rules.iter().any(|r| r.rule.id == "r1"));
+    assert!(path_out.rules.iter().any(|r| r.rule.id == "r2"));
+    assert!(
+        !path_out.rules.iter().any(|r| r.rule.id == "denied-r1"),
+        "denied bundle rules must never load via directory walk"
+    );
+}

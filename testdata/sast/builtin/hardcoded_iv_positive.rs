@@ -1,5 +1,5 @@
 fn encrypt(plaintext: &[u8]) -> Vec<u8> {
-    let iv = [0u8; 16];
+    let iv = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
     // use iv for encryption...
     vec![]
 }

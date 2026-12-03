@@ -90,22 +90,61 @@ scanner:
 
 # ---------------------------------------------------------------------------
 # SAST engine configuration
-# Controls file size limits, timeouts, and parallelism for the SAST engine.
-# Used by the `xzardgz sast scan` subcommand.
+# Engine-wide settings shared by `xzardgz sast scan`, the sast_scan plugin,
+# the security_review SAST pre-pass, and the agent SAST tool. The engine is
+# offline; it never fetches rulesets (see `xzardgz ruleset sync`).
+#
+# max_file_bytes:       files larger than this are skipped (default 5 MiB).
+#                       Also bounds the size of rule files.
+#                       Env: XZARDGZ_SAST_MAX_FILE_BYTES (must be > 0)
+# rule_timeout_ms:      per-rule, per-file evaluation timeout (default 5000).
+#                       Env: XZARDGZ_SAST_RULE_TIMEOUT_MS (must be > 0)
+# max_matches_per_file: cap on matches per rule per file (default 100).
+#                       Env: XZARDGZ_SAST_MAX_MATCHES_PER_FILE (must be > 0)
+# jobs:                 worker threads; 0 = available parallelism (default 0).
+#                       `sast scan --jobs N` overrides this.
+#                       Env: XZARDGZ_SAST_JOBS
+# ruleset_sources_file: optional sources.yaml manifest read by the `ruleset`
+#                       subcommands. When unset, `xzardgz/sources.yaml` in the
+#                       platform config directory is used if it exists
+#                       (~/.config on Linux, ~/Library/Application Support on
+#                       macOS). `ruleset --sources-file` overrides this.
+#                       Env: XZARDGZ_SAST_RULESET_SOURCES_FILE
+#
+# Ruleset search path (not a config key): XZARDGZ_SAST_RULESET_PATHS is a
+# path list of extra rule directories (level 2); ~/.config/xzardgz/rulesets/
+# is level 3 on every OS. See docs/how-to/supply_sast_rulesets.md.
 # ---------------------------------------------------------------------------
 sast:
   max_file_bytes: 5242880
   rule_timeout_ms: 5000
   max_matches_per_file: 100
   jobs: 0
-  # Optional path to a sources.yaml manifest for external ruleset management.
-  # Leave unset to use the default: ~/.config/xzardgz/sources.yaml
-  # ruleset_sources_file: ~/.config/xzardgz/sources.yaml
+  # ruleset_sources_file: ".xzardgz/sources.yaml"
 
 # ---------------------------------------------------------------------------
 # SAST scan configuration
-# Controls which rulesets are loaded, the severity threshold, and output formats.
-# Used by the `xzardgz sast scan` subcommand and the sast_scan plugin.
+# Used by the sast_scan plugin and as the defaults for `xzardgz sast scan`.
+#
+# enabled:              when false the sast_scan plugin run is skipped.
+#                       Env: XZARDGZ_SAST_SCAN_ENABLED (true/false)
+# rulesets:             ruleset ids (builtin:crypto, builtin:security) or rule
+#                       directories. `sast scan --ruleset` replaces this list.
+#                       Env: XZARDGZ_SAST_SCAN_RULESETS (comma separated)
+# severity_threshold:   minimum severity: info, warning, or error. Unknown
+#                       values behave as warning.
+#                       Env: XZARDGZ_SAST_SCAN_SEVERITY_THRESHOLD
+#                       (also accepts low, medium, high, critical)
+# max_findings:         maximum findings reported (default 500).
+#                       Env: XZARDGZ_SAST_SCAN_MAX_FINDINGS (must be > 0)
+# report_formats:       extra files written by the plugin: json, sarif,
+#                       cyclonedx. The Markdown report is always written.
+# ai_confidence_weight: weight of the AI leg in the blended score (0.0-1.0).
+# ai_analysis_enabled:  enable the AI confidence leg (off by default because the
+#                       engine is deterministic). When false the blended score
+#                       equals the static score.
+# confidence_threshold: findings with a blended score below this are dropped,
+#                       unless they carry an absolute violation.
 # ---------------------------------------------------------------------------
 sast_scan:
   enabled: true
@@ -114,12 +153,12 @@ sast_scan:
     - builtin:security
   severity_threshold: warning
   max_findings: 500
-  ai_confidence_weight: 0.5
-  ai_analysis_enabled: false
-  confidence_threshold: 0.5
   report_formats:
     - json
     - sarif
+  ai_confidence_weight: 0.5
+  ai_analysis_enabled: false
+  confidence_threshold: 0.5
 
 # ---------------------------------------------------------------------------
 # Git
@@ -178,8 +217,15 @@ security_review:
     - "markdown"
     - "json"
     - "sarif"
-  # SAST pre-pass: runs the deterministic SAST engine before the AI call.
-  # Disabled by default; enable once the SAST engine is configured.
+  # SAST pre-pass: runs the deterministic SAST engine (configured by the
+  # top-level `sast:` block) before the AI call. Matches become findings and
+  # scoring signals. Disabled by default.
+  # sast_enabled:            run the pre-pass (default false)
+  # sast_rulesets:           ruleset ids or directories
+  #                          (default builtin:crypto, builtin:security)
+  # sast_severity_threshold: info, warning, or error (default warning);
+  #                          validated only when sast_enabled is true
+  # There are no environment variable overrides for these keys.
   sast_enabled: false
   sast_rulesets:
     - builtin:crypto

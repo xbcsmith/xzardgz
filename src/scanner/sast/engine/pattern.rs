@@ -479,20 +479,42 @@ mod scratch_exp {
 
     #[test]
     fn scratch_matrix() {
-        let cases: &[(&str, &str)] = &[
-            ("fn $F() { $$$A\n foo();\n $$$B }", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
-            ("fn $F() { $$$\n foo();\n $$$ }", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
-            ("fn $F() { $$$ foo(); }", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
-            ("fn $F() { $$$ foo(); $$$ }", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
-            ("fn $F() { $$$\n foo();\n }", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
-            ("fn $F() { foo();\n $$$\n bar(); }", "fn a() { foo(); x(); bar(); } fn b() { foo(); bar(); } fn c() { foo(); }"),
-            ("{ $$$\n foo();\n $$$ }", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
-            ("$$$\n foo();\n $$$", "fn a() { foo(); bar(); } fn b() { bar(); foo(); } fn c() { foo(); } fn d() { x(); foo(); y(); z(); } fn e() { bar(); }"),
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "let _: Vec<$$$> = x;",
+                "generic_type",
+                "fn a(x: Vec<i32>, y: Map<i32,i32>, z: Vec<u8>) { let q: Vec<i32> = v; Vec::<u8>::new(); }",
+            ),
+            (
+                "let _: Map<$$$, i32> = x;",
+                "generic_type",
+                "fn a(x: Vec<i32>, y: Map<i32,i32>, z: Map<u8,u8>) { }",
+            ),
+            (
+                "let _: Vec<$_> = x;",
+                "generic_type",
+                "fn a(x: Vec<i32>, y: Map<i32,i32>, z: Vec<u8>) { }",
+            ),
+            (
+                "let _ = ($$$);",
+                "parenthesized_expression",
+                "fn a() { (1); (1,2); }",
+            ),
+            (
+                "let _ = ($A, $$$);",
+                "tuple_expression",
+                "fn a() { (1); (1,2); (3,4,5); }",
+            ),
+            (
+                "fn f(_: ($A, $$$)) {}",
+                "tuple_type",
+                "fn a(x: (i32,u8), y: i32) {}",
+            ),
         ];
         const _X: () = ();
 
-        for (p, src) in cases {
-            let pat = Pattern::try_new(p, SupportLang::Rust);
+        for (p, sel, src) in cases {
+            let pat = Pattern::contextual(p, sel, SupportLang::Rust);
             match pat {
                 Err(e) => println!("PAT {:40?} => COMPILE ERR {e}", p),
                 Ok(pat) => {

@@ -462,6 +462,17 @@ using `thiserror`. Add `PipelineError::Sast(String)` variant to `src/error.rs`
 `max_matches_per_file: usize` (default 100), `jobs: usize` (default 0 =
 `available_parallelism`).
 
+**Implementation notes.** Rule ids must match `^[a-zA-Z0-9._-]+$`, so `/` is not
+allowed (it would collide with path-like ids); an invalid id is a hard error
+even for a rule the compatibility gate would otherwise skip. Severity is mapped
+leniently: `ERROR`, `CRITICAL`, and `HIGH` map to `Error`; `WARNING` and
+`MEDIUM` map to `Warning`; `INFO`, `LOW`, `INVENTORY`, and `EXPERIMENT` map to
+`Info`; any unknown or non-string value falls back to `Warning`, which neither
+hides the finding nor inflates it. `SastError` maps to `PipelineError::Scanner`
+through the `From<SastError>` impl; this is the chosen target, and
+`PipelineError::Sast(String)` is used by the `sast` and `ruleset` command
+handlers for output serialisation and ruleset-command failures.
+
 **First-party test fixture rules**: Author 5-8 first-party Apache-2.0 rules
 under `src/scanner/sast/rules/` covering Rust-specific crypto detections (weak
 RSA key size via the `rsa` crate, MD5/SHA-1 usage via the `md5`/`sha1` crates,
@@ -630,6 +641,17 @@ match must not satisfy the condition.
 optional `language:` switch for cross-language metavariable patterns. Enforce a
 recursion depth limit of 10 to prevent unbounded nesting.
 
+Implemented as of 2026-11-30: `metavariable-pattern` carries a single `pattern`
+string and an optional `language`. The bound text is re-parsed (Rust when
+`language` is absent or unrecognised) and the condition holds when the pattern
+matches anywhere in the re-parsed tree. A nested `Formula` (`patterns:` /
+`pattern-either:` under `metavariable-pattern`) is not evaluated recursively.
+The recursion limit is a guard: `eval_metavar_pattern` returns
+`RecursionLimitExceeded` when called with `depth >= 10`, and `apply_conditions`
+passes `depth + 1` to each call, so the limit is reachable only by a caller that
+starts at a high depth. An unbound metavariable makes the candidate range fail
+the condition rather than raising an error.
+
 **`metavariable-comparison`** (`src/scanner/sast/engine/compare.rs`): A
 deliberately small closed-grammar expression evaluator. Supported: integer and
 float literals, metavariable references, the operators `< <= > >= == !=`, and
@@ -743,6 +765,20 @@ pass when the engine is invoked from within a plugin: the plugin already has a
 filtered file list, and the engine's own prefilter applies its
 aho-corasick/regex pass on top of that to avoid re-walking. When called from
 `SastTool` or the CLI, the engine drives its own walk via `discover.rs`.
+
+**Implementation notes.** As built, `SastEngine` also exposes `scan_detailed`,
+which returns a `SastScanDetail` (the `SastScanReport` plus per-target error
+records, a panic count, the prefiltered file count, and the number of AST parses
+performed), and `scan_files` / `scan_files_detailed`, which scan an explicit
+file list for callers (such as plugins) that already hold a filtered list.
+`scan_files` applies no glob or gitignore filtering, rejects entries that
+resolve outside the root, de-duplicates and sorts the list, and still applies
+the binary/size checks and the prefilter. The prefilter predicate is
+`Pred = Idents | Regexp | And | Or` with no `Not`, and `None` means "always
+analyse": `And` drops `None` children, `Or` is `None` if any alternative is
+`None`, `Inside` contributes its inner predicate, and identifiers are only used
+when guaranteed to occur verbatim (at least three characters, no `$`, not a Rust
+keyword). A construction failure falls back to analysing every file.
 
 #### 4.2 Integrate Feature
 
@@ -1211,6 +1247,22 @@ resolved commit, declared and observed licence, content digest, and rule count.
 | `xzardgz ruleset doctor`          | Validate without scanning: unreachable URLs, missing branches, licence divergence |
 | `xzardgz ruleset assess <source>` | Fetch, run the Phase 1 parser, report supported/gated split                       |
 
+**Implementation notes.** The following deviations from the text above are
+deliberate:
+
+- `ruleset assess` performs a YAML census (rule counts, language and `mode`
+  histograms, per-construct counts, and an approximate likely-supported versus
+  likely-gated split) instead of running the Phase 1 parser, because
+  `src/clients/rulesets/` must not import the scanner. The engine's compile step
+  remains the authoritative gate and reports exact skip reasons.
+- `Oci` is declared in `RulesetSource` and the manifest `kind` field but is not
+  implemented. `sync` and `doctor` report it as skipped with a warning.
+- `Url` sources accept a single YAML rule file over HTTPS, verified against a
+  required SHA-256 `digest` (which is also the cache key). Archives are not
+  supported and `subdir` is not allowed.
+- `ruleset list` shows installed bundles and manifest sources. The builtin
+  rulesets are embedded in the binary and are not listed.
+
 #### 8.2 Integrate Feature
 
 Confirm the `src/clients/rulesets/` module compiles cleanly and that a CI-grep
@@ -1314,9 +1366,22 @@ only input.
 - `tests/sast_conformance.rs` harness
 - `testdata/sast/conformance_baseline.json` checked in
 - Baseline drift detection wired as a test failure
-- Measured pass rate per language recorded in this document (fill in after first
-  run)
+- Measured pass rates recorded in this document (see Phase 9 status below)
 - `docs/explanation/sast_scanning_tool_plan.md` updated with measured pass rates
+
+#### 9.5.1 Measured Status
+
+| Corpus                   | Status                                                                                                                                                           |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| First-party (embedded)   | 25 rules: 23 pass, 2 skipped, 0 fail. Details in `docs/explanation/phase9_conformance_testing_implementation.md`.                                                |
+| External (semgrep-rules) | Not yet measured. No numbers are recorded until a run against a local checkout has been made; the 90% exit bar is therefore not yet verified against the corpus. |
+
+To measure the external corpus, point the harness at a local checkout and run:
+
+```bash
+export XZARDGZ_SEMGREP_RULES_DIR=/path/to/semgrep-rules
+cargo test --test sast_conformance --features sast-integration-tests corpus
+```
 
 #### 9.6 Success Criteria
 
@@ -1437,16 +1502,16 @@ mitigation, and the phase where the mitigation is implemented.
 
 ## Risks
 
-| Risk                                                                  | Likelihood | Impact   | Mitigation                                                                                                                            | Owning Phase |
-| --------------------------------------------------------------------- | ---------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
-| `...` to `$$$` rewrite is subtly wrong in some Rust syntactic context | High       | High     | Context-aware rewrite with one positive and one near-miss fixture per context; Phase 9 conformance baseline is the detector           | 2.1, 9       |
-| Prefilter soundness failure causes silent false negatives             | Medium     | Critical | With/without differential test; no `Not` in the prefilter formula                                                                     | 4.1, 4.4     |
-| Non-commercial or copyleft rules pulled in by default                 | High       | Critical | Deny-by-default licence policy including `Unknown`; default policy denies anything not `Permissive` or `WeakCopyleft`                 | 8.4          |
-| Declared licence diverges from actual repository content              | High       | High     | Verify against the fetched repository file; record both; warn on divergence                                                           | 8.4          |
-| Branch-tracked rulesets make scans irreproducible                     | High       | Medium   | Resolve and pin a commit SHA on every fetch                                                                                           | 8.1          |
-| First-party ruleset coverage is insufficient for v1 crypto use cases  | Medium     | Medium   | Minimum rule counts enforced (15 crypto, 10 security); positive/negative fixtures required for each                                   | 6.1          |
-| Single Rust grammar linked may miss xzardgz's own code patterns       | Low        | Low      | v1 is explicitly scoped to Rust + regex/generic; language expansion is a separate follow-on plan                                      | 0.1          |
-| `ai_confidence_weight` misconfiguration silences valid findings       | Medium     | Medium   | Default `ai_confidence_weight = 0.3` with explicit documentation; required test asserts AI leg disabled yields static score unchanged | 7.1          |
+| Risk                                                                  | Likelihood | Impact   | Mitigation                                                                                                                                                                | Owning Phase |
+| --------------------------------------------------------------------- | ---------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| `...` to `$$$` rewrite is subtly wrong in some Rust syntactic context | High       | High     | Context-aware rewrite with one positive and one near-miss fixture per context; Phase 9 conformance baseline is the detector                                               | 2.1, 9       |
+| Prefilter soundness failure causes silent false negatives             | Medium     | Critical | With/without differential test; no `Not` in the prefilter formula                                                                                                         | 4.1, 4.4     |
+| Non-commercial or copyleft rules pulled in by default                 | High       | Critical | Deny-by-default licence policy including `Unknown`; default policy denies anything not `Permissive` or `WeakCopyleft`                                                     | 8.4          |
+| Declared licence diverges from actual repository content              | High       | High     | Verify against the fetched repository file; record both; warn on divergence                                                                                               | 8.4          |
+| Branch-tracked rulesets make scans irreproducible                     | High       | Medium   | Resolve and pin a commit SHA on every fetch                                                                                                                               | 8.1          |
+| First-party ruleset coverage is insufficient for v1 crypto use cases  | Medium     | Medium   | Minimum rule counts enforced (15 crypto, 10 security); positive/negative fixtures required for each                                                                       | 6.1          |
+| Single Rust grammar linked may miss xzardgz's own code patterns       | Low        | Low      | v1 is explicitly scoped to Rust + regex/generic; language expansion is a separate follow-on plan                                                                          | 0.1          |
+| `ai_confidence_weight` misconfiguration silences valid findings       | Medium     | Medium   | Default `ai_confidence_weight = 0.5`, consistent with the other plugins, with explicit documentation; required test asserts AI leg disabled yields static score unchanged | 7.1          |
 
 ---
 
@@ -1487,7 +1552,7 @@ dependencies and must not be re-added.
 | `docs/how-to/supply_sast_rulesets.md`         | Extend with acquisition, licence policy, `ruleset` subcommands                     | 8     |
 | `README.md`                                   | Add SAST scanning to the feature list                                              | 6, 8  |
 | `config.example.yaml`                         | Add documented `sast:` and `sast_scan:` blocks                                     | 6     |
-| `docs/explanation/sast_scanning_tool_plan.md` | Fill in measured Phase 9 conformance pass rates                                    | 9     |
+| `docs/explanation/sast_scanning_tool_plan.md` | Record Phase 9 status: first-party measured, external corpus not yet measured      | 9     |
 
 All Markdown files pass `markdownlint --fix --config .markdownlint.json` and
 `prettier --write --parser markdown --prose-wrap always` before any phase is
@@ -1497,16 +1562,16 @@ considered complete.
 
 ## Deferred to Separate Plans
 
-| Deferred Item                                                                           | Reason                                                                                                                                                                                           | Trigger to Revisit                                                                                                                                                                        |
-| --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Taint mode** (`mode: taint`; sources, sinks, sanitizers, intraprocedural dataflow)    | Substantial enough to warrant a dedicated plan and review cycle. Full opengrep parity is a whole-program IL and fixpoint solver, approximately 24,650 lines of OCaml equivalent. See Decision 3. | This plan's search-mode engine (Phases 0 through 8) ships and proves out the shared AST layer a taint plan would build on. See `docs/explanation/sast_taint_mode_implementation_plan.md`. |
-| **Deep expressions `<... ...>`, typed metavariables `(T $X)`, `metavariable-analysis`** | Combined approximately 5% of the corpus; deferred to keep this plan achievable.                                                                                                                  | Phase 9 conformance baseline reveals whether these constructs are the dominant source of remaining failures.                                                                              |
-| **Language expansion** (Python, JavaScript/TypeScript, Go, Java, C, C++)                | v1 is scoped to Rust + regex/generic by Decision 3 to keep build time, binary size, and grammar maintenance tractable.                                                                           | After Phase 9 demonstrates search-mode correctness for Rust, language expansion is a natural follow-on.                                                                                   |
-| **CBOM plugin**                                                                         | Needs its own crypto domain model plan; depends on `SastMatch` output from this plan.                                                                                                            | Phase 6 and 7 complete and first-party `builtin:crypto` rules proven out.                                                                                                                 |
-| **PQC plugin**                                                                          | Depends on this plan's `SastMatch` output for crypto detection evidence.                                                                                                                         | Same trigger as CBOM.                                                                                                                                                                     |
-| **OCI ruleset registry source** (`Oci` variant in `RulesetSource`)                      | `RulesetSource` can add this variant without redesign of the acquisition layer.                                                                                                                  | When a deployment requires pulling rulesets from an OCI registry.                                                                                                                         |
-| **`pattern-inside` support**                                                            | 44.6% construct frequency; not trivially layered on top of range algebra. Deserves targeted design work.                                                                                         | After Phase 9 baseline shows what fraction of failures it explains.                                                                                                                       |
+| Deferred Item                                                                                                   | Reason                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Trigger to Revisit                                                                                                                                                                        |
+| --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Taint mode** (`mode: taint`; sources, sinks, sanitizers, intraprocedural dataflow)                            | Substantial enough to warrant a dedicated plan and review cycle. Full opengrep parity is a whole-program IL and fixpoint solver, approximately 24,650 lines of OCaml equivalent. See Decision 3.                                                                                                                                                                                                                                                                                                                                                                                                                          | This plan's search-mode engine (Phases 0 through 8) ships and proves out the shared AST layer a taint plan would build on. See `docs/explanation/sast_taint_mode_implementation_plan.md`. |
+| **Deep expressions `<... ...>`, typed metavariables `(T $X)`, `metavariable-analysis`**                         | Combined approximately 5% of the corpus; deferred to keep this plan achievable.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Phase 9 conformance baseline reveals whether these constructs are the dominant source of remaining failures.                                                                              |
+| **Language expansion** (Python, JavaScript/TypeScript, Go, Java, C, C++)                                        | v1 is scoped to Rust + regex/generic by Decision 3 to keep build time, binary size, and grammar maintenance tractable.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | After Phase 9 demonstrates search-mode correctness for Rust, language expansion is a natural follow-on.                                                                                   |
+| **CBOM plugin**                                                                                                 | Needs its own crypto domain model plan; depends on `SastMatch` output from this plan.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Phase 6 and 7 complete and first-party `builtin:crypto` rules proven out.                                                                                                                 |
+| **PQC plugin**                                                                                                  | Depends on this plan's `SastMatch` output for crypto detection evidence.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Same trigger as CBOM.                                                                                                                                                                     |
+| **OCI ruleset registry source** (`Oci` variant in `RulesetSource`)                                              | `RulesetSource` can add this variant without redesign of the acquisition layer.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | When a deployment requires pulling rulesets from an OCI registry.                                                                                                                         |
+| **Full `pattern-inside` semantics** (binding merge from the container; `pattern-inside` under `pattern-either`) | `Formula::Inside` is implemented in `engine/formula.rs` as a containment filter: inside an `And`, the inner formula is evaluated to container ranges and only candidate ranges fully contained in at least one container are kept. Bindings from the container match are not merged into the candidate, so a metavariable bound only inside the container is not visible to later conditions. The parser rejects `pattern-inside` inside `pattern-either`, so a rule using that shape is reported as a parse failure rather than evaluated. An `And` with only `Inside` conjuncts yields no matches (no positive anchor). | Phase 9 external-corpus failures attributed to container-bound metavariables or `pattern-either` containing `pattern-inside` justify design work on binding merge.                        |
 
 ---
 
-Last updated: 2026-09-10
+Last updated: 2026-11-30

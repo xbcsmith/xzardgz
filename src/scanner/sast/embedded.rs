@@ -252,6 +252,8 @@ mod tests {
             "builtin:security/rust_unsafe_transmute.yaml",
             "builtin:security/rust_shell_command.yaml",
             "builtin:security/rust_openssl_no_verify.yaml",
+            "builtin:security/rust_debug_logging_env.yaml",
+            "builtin:security/rust_http_client_verbose.yaml",
         ];
         for key in &required {
             assert!(rules.contains_key(key), "missing embedded key: {key}");
@@ -274,7 +276,7 @@ mod tests {
                         assert!(!ir.id.is_empty(), "rule in {key} compiled with empty id");
                     }
                     Ok(CompileOutcome::Skipped { rule_id, reasons }) => {
-                        println!("[skip] {key}: rule '{rule_id}' skipped: {reasons:?}");
+                        panic!("embedded rule {key}: '{rule_id}' was skipped: {reasons:?}");
                     }
                     Err(e) => {
                         panic!("embedded rule {key} failed with parse error: {e}");
@@ -323,5 +325,35 @@ mod tests {
             count >= 10,
             "expected at least 10 security rules, got {count}"
         );
+    }
+
+    #[test]
+    fn test_all_embedded_rules_carry_license_and_source_rule_url() {
+        for (key, yaml) in embedded_rules() {
+            let outcomes = parse_and_compile(yaml)
+                .unwrap_or_else(|e| panic!("embedded rule {key} failed YAML parse: {e}"));
+            for outcome in outcomes {
+                let Ok(CompileOutcome::Compiled(ir)) = outcome else {
+                    panic!("embedded rule {key} did not compile");
+                };
+                let meta = ir
+                    .metadata
+                    .unwrap_or_else(|| panic!("embedded rule {key} has no metadata"));
+                assert_eq!(
+                    meta.license.as_deref(),
+                    Some("Apache-2.0"),
+                    "{key}: metadata.license"
+                );
+                let url = meta
+                    .source_rule_url
+                    .unwrap_or_else(|| panic!("{key}: metadata.source-rule-url missing"));
+                let file = key.rsplit('/').next().unwrap_or(key);
+                assert!(
+                    url.starts_with("https://github.com/xbcsmith/xzardgz/blob/main/")
+                        && url.ends_with(file),
+                    "{key}: unexpected source-rule-url {url}"
+                );
+            }
+        }
     }
 }

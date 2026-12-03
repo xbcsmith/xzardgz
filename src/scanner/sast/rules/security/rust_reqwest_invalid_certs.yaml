@@ -20,7 +20,8 @@ rules:
       technology:
         - rust
         - reqwest
-    pattern-either:
-      - pattern: $BUILDER.danger_accept_invalid_certs(true)
-      - pattern: ClientBuilder::new().danger_accept_invalid_certs(true)
-      - pattern: reqwest::ClientBuilder::new().danger_accept_invalid_certs(true)
+    patterns:
+      - pattern: $BUILDER.danger_accept_invalid_certs($FLAG)
+      - metavariable-regex:
+          metavariable: $FLAG
+          regex: '^true$'

@@ -4,8 +4,8 @@
 //!
 //! | Level | Source                                                                   |
 //! |-------|--------------------------------------------------------------------------|
-//! | 1     | `ResolveConfig::cli_rulesets` (builtin ids or filesystem paths) and      |
-//! |       | `ResolveConfig::cli_ruleset_paths` (extra search directories)            |
+//! | 1     | `ResolveConfig::cli_rulesets` (builtin ids, cached source ids, or paths) |
+//! |       | and `ResolveConfig::cli_ruleset_paths` (extra search directories)        |
 //! | 2     | `XZARDGZ_SAST_RULESET_PATHS` environment variable (colon-separated dirs) |
 //! | 3     | `~/.config/xzardgz/rulesets/` user rulesets directory                    |
 //! | 4     | Embedded built-in rules: loaded when no explicit ruleset resolved and    |
@@ -191,9 +191,38 @@ pub fn load_rules_from_dir(dir: &Path, ruleset_id: &str) -> Result<Vec<Namespace
         return Ok(Vec::new());
     }
 
+    // Check bundle manifest policy on the root directory itself before walking.
+    if let Some(reason) = check_bundle_policy(dir) {
+        warn!(
+            dir = %dir.display(),
+            ruleset_id = %ruleset_id,
+            reason = %reason,
+            "ruleset directory skipped"
+        );
+        return Ok(Vec::new());
+    }
+
     let mut rules = Vec::new();
 
-    for entry in WalkDir::new(dir).follow_links(true) {
+    let walker = WalkDir::new(dir)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.file_type().is_dir()
+                && e.path() != dir
+                && let Some(reason) = check_bundle_policy(e.path())
+            {
+                warn!(
+                    dir = %e.path().display(),
+                    reason = %reason,
+                    "cached bundle subdirectory skipped"
+                );
+                return false;
+            }
+            true
+        });
+
+    for entry in walker {
         let entry = match entry {
             Ok(e) => e,
             Err(err) => {
@@ -216,8 +245,11 @@ pub fn load_rules_from_dir(dir: &Path, ruleset_id: &str) -> Result<Vec<Namespace
             continue;
         }
 
-        // The cache bundle manifest lives beside cached rules and is not a rule file.
-        if path.file_name().and_then(|n| n.to_str()) == Some(BUNDLE_MANIFEST_FILE) {
+        // Cache metadata files live beside cached rules and are never rule files.
+        if matches!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(BUNDLE_MANIFEST_FILE) | Some(LATEST_POINTER_FILE)
+        ) {
             continue;
         }
 
@@ -340,6 +372,12 @@ pub fn load_builtin_ruleset(ruleset_id: &str) -> Result<Vec<NamespacedRule>, Sas
 /// acquisition client. It is reserved: it is never parsed as a rule file.
 const BUNDLE_MANIFEST_FILE: &str = "bundle_manifest.yaml";
 
+/// File name of the per-source latest pointer inside the ruleset cache.
+///
+/// Written by `xzardgz ruleset sync` at `<cache_root>/<source_id>/latest.yaml`.
+/// Reserved: never parsed as a rule file.
+const LATEST_POINTER_FILE: &str = "latest.yaml";
+
 /// Typed reason why a ruleset source was not loaded.
 ///
 /// # Examples
@@ -460,7 +498,7 @@ pub struct ResolveOutcome {
 // SearchPaths
 // ---------------------------------------------------------------------------
 
-/// Filesystem inputs for search-path levels 2 and 3.
+/// Filesystem inputs for search-path levels 1 (cache), 2, and 3.
 ///
 /// [`SearchPaths::from_environment`] builds the production value; tests and
 /// embedders construct their own to stay hermetic.
@@ -473,6 +511,7 @@ pub struct ResolveOutcome {
 /// let sp = SearchPaths::default();
 /// assert!(sp.env_dirs.is_empty());
 /// assert!(sp.user_dir.is_none());
+/// assert!(sp.cache_root.is_none());
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct SearchPaths {
@@ -481,6 +520,9 @@ pub struct SearchPaths {
 
     /// Level 3 user rulesets directory; a missing directory is skipped silently.
     pub user_dir: Option<PathBuf>,
+
+    /// Optional ruleset cache root used to resolve synced source IDs.
+    pub cache_root: Option<PathBuf>,
 }
 
 impl SearchPaths {
@@ -488,6 +530,7 @@ impl SearchPaths {
     ///
     /// Level 2 is read from `XZARDGZ_SAST_RULESET_PATHS` (split with the
     /// platform path-list separator). Level 3 is [`user_rulesets_dir`].
+    /// `cache_root` is [`default_cache_root`].
     ///
     /// # Examples
     ///
@@ -498,6 +541,7 @@ impl SearchPaths {
     /// if let Some(dir) = &sp.user_dir {
     ///     assert!(dir.ends_with(".config/xzardgz/rulesets"));
     /// }
+    /// assert!(sp.cache_root.is_some());
     /// ```
     pub fn from_environment() -> Self {
         let env_dirs = std::env::var_os("XZARDGZ_SAST_RULESET_PATHS")
@@ -510,6 +554,7 @@ impl SearchPaths {
         SearchPaths {
             env_dirs,
             user_dir: user_rulesets_dir(),
+            cache_root: Some(default_cache_root()),
         }
     }
 }
@@ -639,8 +684,56 @@ pub fn resolve_rules_in(
         } else {
             let path = PathBuf::from(entry);
             if path.is_dir() {
-                explicit_resolved = true;
-                level1.extend(load_rules_from_dir(&path, entry)?);
+                if let Some(reason) = check_bundle_policy(&path) {
+                    skipped.push(SkippedRuleset {
+                        ruleset_id: entry.clone(),
+                        reason,
+                    });
+                } else {
+                    explicit_resolved = true;
+                    level1.extend(load_rules_from_dir(&path, entry)?);
+                }
+            } else if let Some(cache_root) = &search.cache_root
+                && is_safe_cache_key(entry)
+            {
+                let source_dir = cache_root.join(entry);
+                let latest_path = source_dir.join(LATEST_POINTER_FILE);
+                if latest_path.is_file() {
+                    match std::fs::read_to_string(&latest_path)
+                        .ok()
+                        .and_then(|c| serde_yaml::from_str::<LatestPointerView>(&c).ok())
+                    {
+                        Some(latest) => {
+                            let out = load_cached_ruleset(
+                                entry,
+                                &latest.resolved_commit,
+                                Some(cache_root),
+                            )?;
+                            if out.skipped.is_empty() {
+                                explicit_resolved = true;
+                                level1.extend(out.rules);
+                            } else {
+                                skipped.extend(out.skipped);
+                            }
+                        }
+                        None => {
+                            skipped.push(SkippedRuleset {
+                                ruleset_id: entry.clone(),
+                                reason: RulesetSkipReason::ManifestUnreadable,
+                            });
+                        }
+                    }
+                } else if source_dir.is_dir() {
+                    skipped.push(SkippedRuleset {
+                        ruleset_id: entry.clone(),
+                        reason: RulesetSkipReason::NotCached,
+                    });
+                } else {
+                    skipped.push(SkippedRuleset {
+                        ruleset_id: entry.clone(),
+                        reason: RulesetSkipReason::PathMissing(path),
+                    });
+                }
             } else {
                 skipped.push(SkippedRuleset {
                     ruleset_id: entry.clone(),
@@ -652,7 +745,11 @@ pub fn resolve_rules_in(
     for dir in &config.cli_ruleset_paths {
         let ruleset_id = dir.to_string_lossy().into_owned();
         if dir.is_dir() {
-            level1.extend(load_rules_from_dir(dir, &ruleset_id)?);
+            if let Some(reason) = check_bundle_policy(dir) {
+                skipped.push(SkippedRuleset { ruleset_id, reason });
+            } else {
+                level1.extend(load_rules_from_dir(dir, &ruleset_id)?);
+            }
         } else {
             skipped.push(SkippedRuleset {
                 ruleset_id,
@@ -666,7 +763,11 @@ pub fn resolve_rules_in(
     for dir in &search.env_dirs {
         let ruleset_id = dir.to_string_lossy().into_owned();
         if dir.is_dir() {
-            level2.extend(load_rules_from_dir(dir, &ruleset_id)?);
+            if let Some(reason) = check_bundle_policy(dir) {
+                skipped.push(SkippedRuleset { ruleset_id, reason });
+            } else {
+                level2.extend(load_rules_from_dir(dir, &ruleset_id)?);
+            }
         } else {
             skipped.push(SkippedRuleset {
                 ruleset_id,
@@ -681,7 +782,11 @@ pub fn resolve_rules_in(
         && user_dir.is_dir()
     {
         let ruleset_id = user_dir.to_string_lossy().into_owned();
-        level3.extend(load_rules_from_dir(user_dir, &ruleset_id)?);
+        if let Some(reason) = check_bundle_policy(user_dir) {
+            skipped.push(SkippedRuleset { ruleset_id, reason });
+        } else {
+            level3.extend(load_rules_from_dir(user_dir, &ruleset_id)?);
+        }
     }
 
     // Level 4: embedded defaults.
@@ -749,6 +854,39 @@ fn merge_levels(levels: Vec<Vec<NamespacedRule>>) -> (Vec<NamespacedRule>, Vec<S
 // ---------------------------------------------------------------------------
 // load_cached_ruleset
 // ---------------------------------------------------------------------------
+
+/// Minimal view of the `latest.yaml` pointer written by the ruleset client.
+#[derive(Debug, Deserialize)]
+struct LatestPointerView {
+    resolved_commit: String,
+}
+
+/// Check `bundle_manifest.yaml` in `dir`, returning `Some(reason)` if the
+/// directory is a cached bundle that is unreadable or denied by policy.
+///
+/// Returns `None` when no `bundle_manifest.yaml` is present (ordinary rule
+/// directory) or when `allowed_by_policy` is `true`.
+fn check_bundle_policy(dir: &Path) -> Option<RulesetSkipReason> {
+    let manifest_path = dir.join(BUNDLE_MANIFEST_FILE);
+    if !manifest_path.is_file() {
+        return None;
+    }
+    let manifest: CachedManifestView = match std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|c| serde_yaml::from_str(&c).ok())
+    {
+        Some(m) => m,
+        None => return Some(RulesetSkipReason::ManifestUnreadable),
+    };
+    if !manifest.allowed_by_policy {
+        return Some(RulesetSkipReason::NotAllowedByPolicy {
+            license_class: manifest
+                .license_class
+                .unwrap_or_else(|| "Unknown".to_string()),
+        });
+    }
+    None
+}
 
 /// Minimal view of the `bundle_manifest.yaml` written by the ruleset client.
 ///
@@ -1104,6 +1242,7 @@ mod tests {
         let search = SearchPaths {
             env_dirs: vec![level2.path().to_path_buf()],
             user_dir: Some(level3.path().to_path_buf()),
+            cache_root: None,
         };
         let out = resolve_rules_in(&config, &search).expect("resolve");
 
@@ -1129,6 +1268,7 @@ mod tests {
         let search = SearchPaths {
             env_dirs: vec![env_dir.path().to_path_buf()],
             user_dir: Some(user_dir.path().to_path_buf()),
+            cache_root: None,
         };
         let out = resolve_rules_in(&ResolveConfig::default(), &search).expect("resolve");
         let dups: Vec<&NamespacedRule> = out
@@ -1196,6 +1336,7 @@ mod tests {
         let search = SearchPaths {
             env_dirs: vec![],
             user_dir: Some(user.path().to_path_buf()),
+            cache_root: None,
         };
         let out = resolve_rules_in(&ResolveConfig::default(), &search).expect("resolve");
         assert_eq!(out.rules.len(), 1);
@@ -1207,6 +1348,7 @@ mod tests {
         let search = SearchPaths {
             env_dirs: vec![],
             user_dir: Some(PathBuf::from("/nonexistent/xzardgz/user/rulesets")),
+            cache_root: None,
         };
         let out = resolve_rules_in(&ResolveConfig::default(), &search).expect("resolve");
         assert!(out.warnings.is_empty());
@@ -1402,5 +1544,128 @@ mod tests {
     #[test]
     fn test_default_cache_root_ends_with_xzardgz_rulesets() {
         assert!(default_cache_root().ends_with("xzardgz/rulesets"));
+    }
+
+    #[test]
+    fn test_load_rules_from_dir_skips_latest_yaml_and_bundle_manifest() {
+        let root = new_dir();
+        let dir = make_cache_entry(root.path(), "s", "abc", ALLOWED_MANIFEST);
+        std::fs::write(
+            root.path().join("s").join(LATEST_POINTER_FILE),
+            "resolved_commit: abc\nupdated_at: now\n",
+        )
+        .expect("write latest.yaml");
+        let rules = load_rules_from_dir(&root.path().join("s"), "s").expect("must skip metadata");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].namespaced_id, "s::cached-rule");
+        assert!(dir.join(BUNDLE_MANIFEST_FILE).is_file());
+    }
+
+    #[test]
+    fn test_load_rules_from_dir_skips_denied_bundle_directory() {
+        let root = new_dir();
+        let denied = ALLOWED_MANIFEST
+            .replace("license_class: Permissive", "license_class: StrongCopyleft")
+            .replace("allowed_by_policy: true", "allowed_by_policy: false");
+        let dir = make_cache_entry(root.path(), "denied", "abc", &denied);
+        let rules = load_rules_from_dir(&dir, "denied").expect("must not error");
+        assert!(rules.is_empty(), "denied bundle must never load");
+        // Walking the parent cache directory must also skip the denied subdir.
+        let parent_rules = load_rules_from_dir(root.path(), "cache").expect("must not error");
+        assert!(parent_rules.is_empty(), "denied subdir must never load");
+    }
+
+    #[test]
+    fn test_resolve_rules_in_loads_synced_source_by_id_via_latest_pointer() {
+        let root = new_dir();
+        make_cache_entry(root.path(), "0xdea", "abc123", ALLOWED_MANIFEST);
+        std::fs::write(
+            root.path().join("0xdea").join(LATEST_POINTER_FILE),
+            "resolved_commit: abc123\nbranch: main\nupdated_at: now\n",
+        )
+        .expect("write latest.yaml");
+
+        let config = ResolveConfig {
+            cli_rulesets: vec!["0xdea".to_string()],
+            cli_ruleset_paths: vec![],
+        };
+        let search = SearchPaths {
+            env_dirs: vec![],
+            user_dir: None,
+            cache_root: Some(root.path().to_path_buf()),
+        };
+        let out = resolve_rules_in(&config, &search).expect("resolve");
+        assert!(out.skipped.is_empty(), "{:?}", out.skipped);
+        assert_eq!(out.rules.len(), 1);
+        assert_eq!(out.rules[0].namespaced_id, "0xdea::cached-rule");
+    }
+
+    #[test]
+    fn test_resolve_rules_in_skips_denied_synced_source_by_id_with_policy_reason() {
+        let root = new_dir();
+        let denied = ALLOWED_MANIFEST
+            .replace(
+                "license_class: Permissive",
+                "license_class: NetworkCopyleft",
+            )
+            .replace("allowed_by_policy: true", "allowed_by_policy: false");
+        make_cache_entry(root.path(), "trailofbits", "def456", &denied);
+        std::fs::write(
+            root.path().join("trailofbits").join(LATEST_POINTER_FILE),
+            "resolved_commit: def456\nbranch: main\nupdated_at: now\n",
+        )
+        .expect("write latest.yaml");
+
+        let config = ResolveConfig {
+            cli_rulesets: vec!["trailofbits".to_string()],
+            cli_ruleset_paths: vec![],
+        };
+        let search = SearchPaths {
+            env_dirs: vec![],
+            user_dir: None,
+            cache_root: Some(root.path().to_path_buf()),
+        };
+        let out = resolve_rules_in(&config, &search).expect("resolve");
+        assert_eq!(
+            out.skipped,
+            vec![SkippedRuleset {
+                ruleset_id: "trailofbits".to_string(),
+                reason: RulesetSkipReason::NotAllowedByPolicy {
+                    license_class: "NetworkCopyleft".to_string(),
+                },
+            }]
+        );
+        // Falls back to builtin rather than silently loading denied rules.
+        assert!(
+            out.rules
+                .iter()
+                .all(|r| r.ruleset_id.starts_with("builtin:"))
+        );
+    }
+
+    #[test]
+    fn test_resolve_rules_in_cli_ruleset_dir_with_denied_bundle_records_skip_reason() {
+        let root = new_dir();
+        let denied = ALLOWED_MANIFEST
+            .replace("license_class: Permissive", "license_class: Restricted")
+            .replace("allowed_by_policy: true", "allowed_by_policy: false");
+        let dir = make_cache_entry(root.path(), "cc", "abc", &denied);
+
+        let config = ResolveConfig {
+            cli_rulesets: vec![dir.to_string_lossy().into_owned()],
+            cli_ruleset_paths: vec![],
+        };
+        let out = resolve_rules_in(&config, &SearchPaths::default()).expect("resolve");
+        assert_eq!(
+            out.skipped[0].reason,
+            RulesetSkipReason::NotAllowedByPolicy {
+                license_class: "Restricted".to_string(),
+            }
+        );
+        assert!(
+            out.rules
+                .iter()
+                .all(|r| r.ruleset_id.starts_with("builtin:"))
+        );
     }
 }

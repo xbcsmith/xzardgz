@@ -99,9 +99,10 @@ Arguments and options:
 
 - `<PATH>`: Directory to scan. Required; omitting it is a usage error.
 - `--ruleset <ID|PATH>`: Repeatable. A builtin id (`builtin:crypto`,
-  `builtin:security`) or a directory of YAML rule files. When given, it replaces
-  the default set. When omitted, `sast_scan.rulesets` from the configuration is
-  used, which defaults to both builtin rulesets.
+  `builtin:security`), a synced ruleset source id installed by `ruleset sync`,
+  or a directory of YAML rule files. When given, it replaces the default set.
+  When omitted, `sast_scan.rulesets` from the configuration is used, which
+  defaults to both builtin rulesets.
 - `--ruleset-path <DIR>`: Repeatable. Extra directory searched for rule files,
   loaded in addition to the `--ruleset` entries.
 - `--format <FORMAT>`: Output projection, case-insensitive. `json` (default) is

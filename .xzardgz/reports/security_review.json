@@ -1,37 +1,37 @@
 {
   "version": "1",
-  "report_id": "01M8PEFFKQGPDCCA2ED8GTT3YR",
-  "generated_at": "2026-11-30T14:41:54.807519Z",
+  "report_id": "01M8Y7X6BGN4B1K30280PYBM1B",
+  "generated_at": "2026-12-03T15:20:59.504277Z",
   "plugin_name": "security-review",
-  "repository_name": "test-repo",
-  "repository_url": "https://github.com/org/test-repo",
+  "repository_name": "repo",
+  "repository_url": null,
   "head_commit": null,
-  "workspace_id": "01M8PEFFJH8TQFVD5H4SAGCJM1",
+  "workspace_id": "01M8Y7X67BZH1AY62HP0MSH9FX",
   "scan_artifact_version": null,
   "provider_metadata": null,
   "model_id": null,
   "findings": {
     "findings": [
       {
-        "kind": "rust-md5-usage",
-        "title": "MEDIUM: MD5 is a cryptographically broken hash function (CWE-327, CW",
-        "description": "SAST rule rust-md5-usage: MD5 is a cryptographically broken hash function (CWE-327, CWE-328) with known collision vulnerabilities. Use SHA-256 (sha2 crate) or SHA-3 (sha3 crate) for security-sensitive hashing. (matched `md5::compute(data)`)\n\nExploitability: Deterministic SAST match (rule confidence: high)\n\nImpact: MD5 is a cryptographically broken hash function (CWE-327, CWE-328) with known collision vulnerabilities. Use SHA-256 (sha2 crate) or SHA-3 (sha3 crate) for security-sensitive hashing.\n\nRemediation: Review the flagged code against rule rust-md5-usage and replace the insecure construct.\n\nCWE: CWE-327\n\nOWASP: A02:2021 - Cryptographic Failures",
-        "file_path": "lib.rs",
-        "line": 2,
-        "severity": "Medium",
-        "confidence": 1.0,
+        "kind": "secrets",
+        "title": "CRITICAL: data exposure",
+        "description": "Possible credential reference\n\nExploitability: high\n\nImpact: data exposure\n\nRemediation: use env vars\n\nCWE: CWE-798\n\nOWASP: A07:2021",
+        "file_path": "src/main.rs",
+        "line": 10,
+        "severity": "Critical",
+        "confidence": 0.45,
         "tags": [
-          "sast",
-          "CWE-327",
-          "A02:2021 - Cryptographic Failures"
+          "secrets",
+          "CWE-798",
+          "A07:2021"
         ],
-        "static_score": 1.0,
-        "ai_score": null
+        "static_score": 0.0,
+        "ai_score": 0.9
       }
     ]
   },
   "diagnostics": [],
-  "risk_band": "Medium",
+  "risk_band": "Critical",
   "scores": {},
   "correlation_id": null
 }
