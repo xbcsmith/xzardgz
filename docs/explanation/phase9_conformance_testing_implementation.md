@@ -17,7 +17,8 @@ last-known good state so that regressions are detected automatically in CI.
 Phase 9 delivers:
 
 - `src/scanner/sast/conformance.rs` -- the full harness implementation.
-- `testdata/sast/conformance_baseline.json` -- the initial golden baseline.
+- `testdata/sast/conformance_baseline.json` -- the golden baseline covering all
+  27 embedded first-party rules.
 - `testdata/sast/conformance/` -- fixture files for every built-in rule.
 - `testdata/sast/conformance/synthetic_*.yaml` and `synthetic_*.rs` -- isolated
   synthetic fixtures for unit-testing the harness itself.
@@ -37,7 +38,7 @@ src/scanner/sast/conformance.rs
   run_rule_conformance()        -- orchestrate the three steps above
   ConformanceBaseline           -- JSON baseline loader and regression detector
   RuleConformanceResult         -- Pass | Fail { missed, fp } | Skipped
-  Annotation                   -- single annotation with line numbers and kind
+  Annotation                    -- single annotation with line numbers and kind
   AnnotationKind                -- RuleId | Ok | TodoRuleId
   ConformanceError              -- Io | Json | Scan | UnsupportedLanguage
 ```
@@ -76,8 +77,12 @@ scan_in_memory()            --> Vec<u32>  (matched line numbers, 1-based)
 
 ## Annotation Format
 
-Annotations are line comments placed directly above the target line or inline on
-the same line as the target code.
+Annotations are line comments (`//`, `#`, `/* ... */`, or `<!-- ... -->`) placed
+directly above the target line or inline on the same line as the target code.
+Inline `//` detection skips URI scheme slashes such as `https://` so inline
+annotations on lines containing URLs are still parsed accurately.
+Comma-separated rule identifiers (`ruleid: id1, id2` and `todoruleid: id1, id2`)
+emit one `Annotation` per rule id.
 
 ### Above-style (most common)
 
@@ -86,7 +91,8 @@ the same line as the target code.
 let _ = md5::compute(b"hello");
 ```
 
-The comment is on its own line. `target_line` = `annotation_line + 1`. The
+The comment is on its own line. `target_line` = `annotation_line + 1` (or the
+next non-annotation line when multiple above-style annotations are stacked). The
 scanner must match line 2.
 
 ### Inline-style
@@ -134,42 +140,48 @@ path and compile deterministically without AST dependencies.
 ## First-Party Rule Results
 
 The table below records the state captured in
-`testdata/sast/conformance_baseline.json`.
+`testdata/sast/conformance_baseline.json`. Every embedded first-party rule has a
+checked-in conformance fixture and passes conformance (`100%`).
 
-| Rule                                | Baseline status      |
-| ----------------------------------- | -------------------- |
-| `regex-hardcoded-const-secret`      | pass                 |
-| `regex-hardcoded-db-url`            | pass                 |
-| `regex-hardcoded-secret-assignment` | pass                 |
-| `rust-aes-ecb-mode`                 | pass                 |
-| `rust-blowfish-cipher`              | pass                 |
-| `rust-crc32-for-security`           | pass                 |
-| `rust-des-cipher`                   | pass                 |
-| `rust-hardcoded-iv`                 | pass                 |
-| `rust-hardcoded-password-field`     | skipped (no fixture) |
-| `rust-hardcoded-salt`               | pass                 |
-| `rust-md5-usage`                    | pass                 |
-| `rust-openssl-no-verify`            | pass                 |
-| `rust-pbkdf2-low-rounds`            | pass                 |
-| `rust-pkcs1v15-encrypt`             | pass                 |
-| `rust-rc4-cipher`                   | pass                 |
-| `rust-reqwest-invalid-certs`        | pass                 |
-| `rust-reqwest-invalid-hostnames`    | pass                 |
-| `rust-sha1-hmac`                    | pass                 |
-| `rust-sha1-usage`                   | pass                 |
-| `rust-shell-command-injection`      | pass                 |
-| `rust-triple-des-cipher`            | pass                 |
-| `rust-unsafe-ffi-call`              | skipped (no fixture) |
-| `rust-unsafe-transmute`             | pass                 |
-| `rust-weak-prng`                    | pass                 |
-| `rust-weak-rsa-key`                 | pass                 |
+| Rule                                | Baseline status |
+| ----------------------------------- | --------------- |
+| `regex-hardcoded-const-secret`      | pass            |
+| `regex-hardcoded-db-url`            | pass            |
+| `regex-hardcoded-secret-assignment` | pass            |
+| `rust-aes-ecb-mode`                 | pass            |
+| `rust-blowfish-cipher`              | pass            |
+| `rust-crc32-for-security`           | pass            |
+| `rust-debug-logging-env-forced`     | pass            |
+| `rust-des-cipher`                   | pass            |
+| `rust-hardcoded-iv`                 | pass            |
+| `rust-hardcoded-password-field`     | pass            |
+| `rust-hardcoded-salt`               | pass            |
+| `rust-http-client-verbose-enabled`  | pass            |
+| `rust-md5-usage`                    | pass            |
+| `rust-openssl-no-verify`            | pass            |
+| `rust-pbkdf2-low-rounds`            | pass            |
+| `rust-pkcs1v15-encrypt`             | pass            |
+| `rust-rc4-cipher`                   | pass            |
+| `rust-reqwest-invalid-certs`        | pass            |
+| `rust-reqwest-invalid-hostnames`    | pass            |
+| `rust-sha1-hmac`                    | pass            |
+| `rust-sha1-usage`                   | pass            |
+| `rust-shell-command-injection`      | pass            |
+| `rust-triple-des-cipher`            | pass            |
+| `rust-unsafe-ffi-call`              | pass            |
+| `rust-unsafe-transmute`             | pass            |
+| `rust-weak-prng`                    | pass            |
+| `rust-weak-rsa-key`                 | pass            |
 
 ## Baseline Management
 
 The checked-in file `testdata/sast/conformance_baseline.json` is the reference
 point for regression detection. The
 `test_first_party_baseline_has_no_regressions` test loads this file and fails if
-any rule that was `"pass"` in the baseline is now `Fail`.
+any embedded rule is missing from the baseline or if any rule that was `"pass"`
+in the baseline is now `Fail`. Similarly,
+`test_first_party_rules_with_fixtures_all_pass` requires every embedded rule to
+have a conformance fixture and pass.
 
 ### Updating the baseline after intentional changes
 
@@ -178,14 +190,12 @@ regenerate the baseline by running all first-party conformance tests and
 recording the results:
 
 ```bash
-cargo test --test sast_conformance first_party 2>&1 \
-    | grep "rule '" \
-    | ...
+cargo test --test sast_conformance first_party
 ```
 
-Alternatively, write a small binary or build script that calls
-`run_rule_conformance` for every embedded rule and serialises the results to
-`conformance_baseline.json` with the current date in `generated_at`.
+Update `testdata/sast/conformance_baseline.json` with the current date in
+`generated_at` and the status (`"pass"`, `"fail"`, or `"skipped(<reason>)"`) for
+every embedded rule.
 
 A rule that moves from `pass` to `Skipped` (fixture removed) is not a
 regression. A rule that moves from `pass` to `Fail` is always a regression and
@@ -213,26 +223,25 @@ cargo test --test sast_conformance --features sast-integration-tests corpus
 ```
 
 The corpus tests walk the directory tree at `XZARDGZ_SEMGREP_RULES_DIR`, compile
-every YAML file, and run conformance against sibling fixture files. When the env
-var is unset the test module is compiled but exits immediately with a skip
-message rather than failing.
+every `.yaml` and `.yml` rule file, and run conformance against sibling fixture
+files. When the env var is unset the test module is compiled but exits
+immediately with a skip message rather than failing.
 
 ## Measured Pass Rates
 
-The table below will be filled in after the first full corpus run.
-
 | Corpus                   | Total rules | Passed | Skipped | Failed | Pass rate |
 | ------------------------ | ----------- | ------ | ------- | ------ | --------- |
-| First-party (embedded)   | 25          | 23     | 2       | 0      | 100%      |
+| First-party (embedded)   | 27          | 27     | 0       | 0      | 100%      |
 | External (semgrep-rules) | TBD         | TBD    | TBD     | TBD    | TBD       |
 
 ## Exit Bar
 
 The external corpus gate
 (`test_external_corpus_at_least_90_percent_of_v1_rules_pass`) requires at least
-90% of v1-language corpus rules with annotated fixtures to produce `Pass`. Rules
-that produce `Skipped` (no applicable annotations for the rule id being tested,
-or unsupported language) are excluded from the denominator.
+90% of non-skipped v1-language corpus rules with annotated fixtures to produce
+`Pass`. Rules that produce `Skipped` (no applicable annotations for the rule id
+being tested, `todoruleid:` only, or unsupported language) are excluded from the
+denominator (`total`).
 
 The 90% bar is a minimum quality threshold. It is expected to rise toward 100%
 as the formula engine gains broader construct coverage in later phases.

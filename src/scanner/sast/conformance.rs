@@ -87,8 +87,9 @@ pub struct Annotation {
     /// The 1-based line number to which this annotation applies.
     ///
     /// For above-style annotations (the comment is the only content on the
-    /// line) this equals `annotation_line + 1`. For inline annotations it
-    /// equals `annotation_line`.
+    /// line) this equals `annotation_line + 1` (or the next non-annotation line
+    /// when multiple above-style annotations are stacked). For inline
+    /// annotations it equals `annotation_line`.
     pub target_line: u32,
     /// The semantic kind of this annotation.
     pub kind: AnnotationKind,
@@ -333,15 +334,55 @@ impl ConformanceBaseline {
 // parse_annotations
 // ---------------------------------------------------------------------------
 
+/// Extract `(marker_byte_offset, comment_body)` for the first comment marker
+/// on `line` whose body starts with a recognized annotation prefix.
+fn extract_annotation_comment(line: &str) -> Option<(usize, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let candidate = if line[i..].starts_with("<!--") {
+            let body = line[i + 4..].trim();
+            let body = body.strip_suffix("-->").unwrap_or(body).trim();
+            Some((i, body))
+        } else if line[i..].starts_with("/*") {
+            let body = line[i + 2..].trim();
+            let body = body.strip_suffix("*/").unwrap_or(body).trim();
+            Some((i, body))
+        } else if line[i..].starts_with("//") && (i == 0 || bytes[i - 1] != b':') {
+            Some((i, line[i + 2..].trim()))
+        } else if bytes[i] == b'#' {
+            Some((i, line[i + 1..].trim()))
+        } else {
+            None
+        };
+
+        if let Some((start, body)) = candidate
+            && (body.starts_with("ruleid:")
+                || body.starts_with("ok:")
+                || body.starts_with("todoruleid:"))
+        {
+            return Some((start, body));
+        }
+
+        let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    None
+}
+
 /// Parse conformance annotations from a fixture source string.
 ///
-/// Scans `src` line-by-line for comment markers (`//` or `#`) followed by one
-/// of the recognised annotation prefixes (`ruleid:`, `ok:`, `todoruleid:`).
+/// Scans `src` line-by-line for comment markers (`//`, `#`, `/* ... */`, or
+/// `<!-- ... -->`) followed by one of the recognised annotation prefixes
+/// (`ruleid:`, `ok:`, `todoruleid:`). Comma-separated rule identifiers on a
+/// single `ruleid:` or `todoruleid:` line (e.g. `// ruleid: rule-a, rule-b`)
+/// produce one [`Annotation`] per identifier.
 ///
 /// The annotation `target_line` is determined by placement:
 ///
 /// - **Above annotation**: the comment is the only content on the line.
-///   `target_line` is `annotation_line + 1`.
+///   `target_line` is `annotation_line + 1` (or the next non-annotation line
+///   when multiple above-style annotations are stacked).
 /// - **Inline annotation**: code precedes the comment on the same line.
 ///   `target_line` is `annotation_line`.
 ///
@@ -368,48 +409,76 @@ impl ConformanceBaseline {
 /// );
 /// ```
 pub fn parse_annotations(src: &str) -> Vec<Annotation> {
-    let mut annotations = Vec::new();
+    let mut annotations: Vec<Annotation> = Vec::new();
+    let mut pending_above_indices: Vec<usize> = Vec::new();
+    let mut total_lines: u32 = 0;
 
     for (idx, line) in src.lines().enumerate() {
         let line_number = (idx as u32) + 1;
-        let trimmed = line.trim();
+        total_lines = line_number;
 
-        // A pure-comment line has only a comment marker (and optional whitespace)
-        // before the annotation text. Inline comments have code before the marker.
-        let is_pure_comment = trimmed.starts_with("//") || trimmed.starts_with('#');
-
-        // Extract the text that follows the first comment marker.
-        let comment_content = if let Some(pos) = line.find("//") {
-            line[pos + 2..].trim()
-        } else if let Some(pos) = line.find('#') {
-            line[pos + 1..].trim()
-        } else {
+        let Some((marker_start, comment_content)) = extract_annotation_comment(line) else {
+            for pending_idx in pending_above_indices.drain(..) {
+                annotations[pending_idx].target_line = line_number;
+            }
             continue;
         };
 
-        // Above-style: target is the following line.
-        // Inline-style: target is the same line.
-        let (annotation_line, target_line) = if is_pure_comment {
-            (line_number, line_number + 1)
-        } else {
-            (line_number, line_number)
-        };
+        // A pure-comment line has only whitespace before the comment marker.
+        let is_pure_comment = line[..marker_start].trim().is_empty();
+        if !is_pure_comment {
+            for pending_idx in pending_above_indices.drain(..) {
+                annotations[pending_idx].target_line = line_number;
+            }
+        }
 
-        let kind = if let Some(rest) = comment_content.strip_prefix("ruleid:") {
-            AnnotationKind::RuleId(rest.trim().to_string())
+        let kinds: Vec<AnnotationKind> = if let Some(rest) = comment_content.strip_prefix("ruleid:")
+        {
+            rest.split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| AnnotationKind::RuleId(id.to_string()))
+                .collect()
         } else if comment_content.starts_with("ok:") {
-            AnnotationKind::Ok
+            vec![AnnotationKind::Ok]
         } else if let Some(rest) = comment_content.strip_prefix("todoruleid:") {
-            AnnotationKind::TodoRuleId(rest.trim().to_string())
+            rest.split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| AnnotationKind::TodoRuleId(id.to_string()))
+                .collect()
         } else {
-            continue;
+            Vec::new()
         };
 
-        annotations.push(Annotation {
-            annotation_line,
-            target_line,
-            kind,
-        });
+        if kinds.is_empty() {
+            if is_pure_comment {
+                for pending_idx in pending_above_indices.drain(..) {
+                    annotations[pending_idx].target_line = line_number;
+                }
+            }
+            continue;
+        }
+
+        for kind in kinds {
+            let entry_idx = annotations.len();
+            annotations.push(Annotation {
+                annotation_line: line_number,
+                target_line: if is_pure_comment {
+                    line_number + 1
+                } else {
+                    line_number
+                },
+                kind,
+            });
+            if is_pure_comment {
+                pending_above_indices.push(entry_idx);
+            }
+        }
+    }
+
+    for pending_idx in pending_above_indices {
+        annotations[pending_idx].target_line = total_lines + 1;
     }
 
     annotations
@@ -807,6 +876,46 @@ mod tests {
         assert_eq!(annotations[0].target_line, 3);
     }
 
+    #[test]
+    fn test_parse_annotations_comma_separated_rule_ids_emit_multiple() {
+        let src = "# ruleid: rule-a, rule-b\ndanger();\n";
+        let annotations = parse_annotations(src);
+        assert_eq!(annotations.len(), 2);
+        assert_eq!(annotations[0].target_line, 2);
+        assert_eq!(annotations[1].target_line, 2);
+        assert!(matches!(&annotations[0].kind, AnnotationKind::RuleId(id) if id == "rule-a"));
+        assert!(matches!(&annotations[1].kind, AnnotationKind::RuleId(id) if id == "rule-b"));
+    }
+
+    #[test]
+    fn test_parse_annotations_stacked_above_annotations_share_code_line() {
+        let src = "// ruleid: rule-a\n// ruleid: rule-b\ndanger();\n";
+        let annotations = parse_annotations(src);
+        assert_eq!(annotations.len(), 2);
+        assert_eq!(annotations[0].target_line, 3);
+        assert_eq!(annotations[1].target_line, 3);
+    }
+
+    #[test]
+    fn test_parse_annotations_inline_after_url_literal_skips_scheme_slashes() {
+        let src = "let u = \"https://example.com\"; // ruleid: url-rule\n";
+        let annotations = parse_annotations(src);
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].target_line, 1);
+        assert!(matches!(&annotations[0].kind, AnnotationKind::RuleId(id) if id == "url-rule"));
+    }
+
+    #[test]
+    fn test_parse_annotations_block_and_html_comments_recognized() {
+        let src = "/* ruleid: c-rule */\nfoo();\n<!-- ok: safe html -->\n<p>hi</p>\n";
+        let annotations = parse_annotations(src);
+        assert_eq!(annotations.len(), 2);
+        assert_eq!(annotations[0].target_line, 2);
+        assert!(matches!(&annotations[0].kind, AnnotationKind::RuleId(id) if id == "c-rule"));
+        assert_eq!(annotations[1].target_line, 4);
+        assert!(matches!(annotations[1].kind, AnnotationKind::Ok));
+    }
+
     // ---------------------------------------------------------------------------
     // check_conformance
     // ---------------------------------------------------------------------------
@@ -1147,7 +1256,11 @@ mod tests {
 
     #[test]
     fn test_conformance_baseline_detect_regressions_ignores_skipped_baseline_entries() {
-        let json = r#"{"version":"1","generated_at":"2026-01-01","entries":{"my-rule":"skipped(no fixture)"}}"#;
+        let json = r#"{
+            "version": "1",
+            "generated_at": "2026-01-01",
+            "entries": { "my-rule": "skipped(no fixture)" }
+        }"#;
         let baseline = ConformanceBaseline::from_json_str(json).unwrap();
         let current = vec![(
             "my-rule".to_string(),

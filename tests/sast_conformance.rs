@@ -4,14 +4,14 @@
 //! the results declared by its conformance fixture. It is structured in five
 //! layers, each of which can run independently:
 //!
-//! | Module                   | What it tests                                              |
-//! | ------------------------ | ---------------------------------------------------------- |
-//! | `annotation_parsing_tests`  | `parse_annotations` unit contract                       |
-//! | `conformance_check_tests`   | `check_conformance` unit contract                       |
-//! | `baseline_tests`            | `ConformanceBaseline` load and regression detection      |
+//! | Module                        | What it tests                                          |
+//! | ----------------------------- | ------------------------------------------------------ |
+//! | `annotation_parsing_tests`    | `parse_annotations` unit contract                      |
+//! | `conformance_check_tests`     | `check_conformance` unit contract                      |
+//! | `baseline_tests`              | `ConformanceBaseline` load and regression detection    |
 //! | `synthetic_conformance_tests` | End-to-end: compile synthetic YAML, run, assert result |
-//! | `first_party_tests`         | All embedded rules vs. their checked-in fixtures         |
-//! | `corpus_tests`              | External semgrep-rules corpus (feature-gated)            |
+//! | `first_party_tests`           | All embedded rules vs. their checked-in fixtures       |
+//! | `corpus_tests`                | External semgrep-rules corpus (feature-gated)          |
 
 #[path = "helpers/sast_corpus.rs"]
 mod sast_corpus;
@@ -318,6 +318,24 @@ mod synthetic_conformance_tests {
     }
 
     #[test]
+    fn test_synthetic_hash_comment_annotations_pass_and_skip_todo() {
+        let rule = compile_first_rule_from_yaml(SYNTHETIC_PASS_RULE_YAML);
+        let fixture = concat!(
+            "# ruleid: synthetic-pass-rule\n",
+            "SYNTHETIC_UNSAFE_CALL_42\n",
+            "# ok: safe value\n",
+            "SYNTHETIC_SAFE_VALUE\n",
+            "# todoruleid: synthetic-pass-rule\n",
+            "SYNTHETIC_FUTURE_VARIANT\n",
+        );
+        let result = run_rule_conformance(&rule, fixture);
+        assert!(
+            result.is_pass(),
+            "hash-comment fixture should produce Pass while ignoring # todoruleid:, got {result:?}"
+        );
+    }
+
+    #[test]
     fn test_baseline_drift_detected_when_pass_becomes_fail() {
         // Artificially create a baseline with synthetic-pass-rule as "pass".
         let json = concat!(
@@ -398,43 +416,52 @@ mod first_party_tests {
         let fixture_dir = conformance_fixture_dir();
         let rules = embedded_rules();
         let mut failures: Vec<String> = Vec::new();
+        let mut checked_count = 0usize;
 
-        for yaml in rules.values() {
-            let outcomes = match parse_and_compile(yaml) {
-                Ok(o) => o,
-                Err(e) => {
-                    eprintln!("YAML parse error (should not happen for embedded rules): {e}");
-                    continue;
-                }
-            };
+        for (key, yaml) in rules {
+            let outcomes = parse_and_compile(yaml)
+                .unwrap_or_else(|e| panic!("embedded rule '{key}' YAML parse error: {e}"));
 
             for outcome in outcomes {
                 match outcome {
                     Ok(CompileOutcome::Compiled(rule)) => {
                         let fixture_path = fixture_dir.join(format!("{}.rs", rule.id));
-                        if fixture_path.exists() {
-                            let src = std::fs::read_to_string(&fixture_path).unwrap_or_else(|e| {
-                                panic!("failed to read fixture {}: {e}", fixture_path.display())
-                            });
-                            let result = run_rule_conformance(&rule, &src);
-                            if result.is_fail() {
-                                failures.push(format!(
-                                    "rule '{}' failed conformance: {result:?}",
-                                    rule.id
-                                ));
-                            }
+                        if !fixture_path.exists() {
+                            failures.push(format!(
+                                "rule '{}' is missing conformance fixture {}",
+                                rule.id,
+                                fixture_path.display()
+                            ));
+                            continue;
+                        }
+                        let src = std::fs::read_to_string(&fixture_path).unwrap_or_else(|e| {
+                            panic!("failed to read fixture {}: {e}", fixture_path.display())
+                        });
+                        checked_count += 1;
+                        let result = run_rule_conformance(&rule, &src);
+                        if !result.is_pass() {
+                            failures.push(format!(
+                                "rule '{}' did not pass conformance: {result:?}",
+                                rule.id
+                            ));
                         }
                     }
-                    Ok(CompileOutcome::Skipped { rule_id, .. }) => {
-                        eprintln!("[skip] embedded rule '{rule_id}' was not compiled");
+                    Ok(CompileOutcome::Skipped { rule_id, reasons }) => {
+                        failures.push(format!(
+                            "embedded rule '{rule_id}' was unexpectedly skipped: {reasons:?}"
+                        ));
                     }
                     Err(e) => {
-                        eprintln!("compile error for embedded rule: {e}");
+                        failures.push(format!("compile error for embedded rule '{key}': {e}"));
                     }
                 }
             }
         }
 
+        assert!(
+            checked_count >= 25,
+            "expected at least 25 first-party conformance checks, ran {checked_count}"
+        );
         assert!(
             failures.is_empty(),
             "first-party conformance failures:\n{}",
@@ -452,6 +479,7 @@ mod first_party_tests {
 
         let rules = embedded_rules();
         let mut current: Vec<(String, RuleConformanceResult)> = Vec::new();
+        let mut missing_baseline_entries: Vec<String> = Vec::new();
 
         for yaml in rules.values() {
             let outcomes = match parse_and_compile(yaml) {
@@ -462,6 +490,9 @@ mod first_party_tests {
             for outcome in outcomes {
                 match outcome {
                     Ok(CompileOutcome::Compiled(rule)) => {
+                        if !baseline.entries.contains_key(&rule.id) {
+                            missing_baseline_entries.push(rule.id.clone());
+                        }
                         let fixture_path = fixture_dir.join(format!("{}.rs", rule.id));
                         let result = if fixture_path.exists() {
                             let src = std::fs::read_to_string(&fixture_path).unwrap_or_else(|e| {
@@ -483,6 +514,12 @@ mod first_party_tests {
                 }
             }
         }
+
+        assert!(
+            missing_baseline_entries.is_empty(),
+            "embedded rules missing from conformance_baseline.json:\n{}",
+            missing_baseline_entries.join("\n")
+        );
 
         let regressions = baseline.detect_regressions(&current);
         assert!(
@@ -565,9 +602,9 @@ mod first_party_tests {
 #[cfg(feature = "sast-integration-tests")]
 mod corpus_tests {
     use super::sast_corpus;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use xzardgz::scanner::sast::conformance::{
-        RuleConformanceResult, parse_annotations, run_rule_conformance,
+        ConformanceBaseline, RuleConformanceResult, parse_annotations, run_rule_conformance,
     };
     use xzardgz::scanner::sast::rule::ir::CompileOutcome;
     use xzardgz::scanner::sast::rule::parse::parse_and_compile;
@@ -577,16 +614,17 @@ mod corpus_tests {
 
     fn fixture_extensions() -> &'static [&'static str] {
         &[
-            "rs", "go", "py", "js", "ts", "java", "c", "cpp", "txt", "rb",
+            "rs", "go", "py", "js", "ts", "java", "c", "cpp", "txt", "rb", "sh", "bash", "yaml",
+            "yml", "json", "toml", "hcl", "tf", "php", "cs", "kt", "swift",
         ]
     }
 
-    fn find_sibling_fixture(rule_yaml_path: &Path) -> Option<std::path::PathBuf> {
+    fn find_sibling_fixture(rule_yaml_path: &Path) -> Option<PathBuf> {
         let stem = rule_yaml_path.file_stem()?.to_str()?;
         let dir = rule_yaml_path.parent()?;
         for ext in fixture_extensions() {
             let candidate = dir.join(format!("{stem}.{ext}"));
-            if candidate.exists() {
+            if candidate.exists() && candidate != rule_yaml_path {
                 return Some(candidate);
             }
         }
@@ -598,27 +636,32 @@ mod corpus_tests {
         !annotations.is_empty()
     }
 
-    /// Assert that at least 90% of v1-language corpus rules with sibling
-    /// fixtures pass conformance. Rules whose fixture has no annotations are
-    /// skipped (not counted toward the bar).
-    ///
-    /// The test exits gracefully (without failure) when
-    /// `XZARDGZ_SEMGREP_RULES_DIR` is unset or points at a non-directory.
-    #[test]
-    fn test_external_corpus_at_least_90_percent_of_v1_rules_pass() {
-        let corpus_dir = match sast_corpus::semgrep_rules_dir() {
-            Some(d) => d,
-            None => return, // corpus not available, skip gracefully
+    struct CorpusSummary {
+        total: usize,
+        passed: usize,
+        skipped: usize,
+        failed_rules: Vec<String>,
+        results: Vec<(String, RuleConformanceResult)>,
+    }
+
+    fn evaluate_corpus_dir(corpus_dir: &Path) -> CorpusSummary {
+        let mut summary = CorpusSummary {
+            total: 0,
+            passed: 0,
+            skipped: 0,
+            failed_rules: Vec::new(),
+            results: Vec::new(),
         };
 
-        let mut total = 0usize;
-        let mut passed = 0usize;
-        let mut failed_rules: Vec<String> = Vec::new();
-
-        for entry in walkdir::WalkDir::new(&corpus_dir)
+        for entry in walkdir::WalkDir::new(corpus_dir)
             .into_iter()
             .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().map(|x| x == "yaml").unwrap_or(false))
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| x == "yaml" || x == "yml")
+            })
         {
             let rule_path = entry.path();
             let yaml = match std::fs::read_to_string(rule_path) {
@@ -663,41 +706,119 @@ mod corpus_tests {
                     continue;
                 }
 
-                total += 1;
                 let result = run_rule_conformance(&rule, &fixture_src);
-                match result {
+                match &result {
                     RuleConformanceResult::Pass => {
-                        passed += 1;
+                        summary.total += 1;
+                        summary.passed += 1;
                     }
                     RuleConformanceResult::Fail { .. } => {
-                        failed_rules.push(rule.id.clone());
+                        summary.total += 1;
+                        summary.failed_rules.push(rule.id.clone());
                     }
                     RuleConformanceResult::Skipped(_) => {
                         // Skipped rules do not count toward the 90% bar.
+                        summary.skipped += 1;
                     }
                 }
+                summary.results.push((rule.id, result));
             }
         }
 
-        if total == 0 {
+        summary
+    }
+
+    /// Assert that at least 90% of v1-language corpus rules with sibling
+    /// fixtures pass conformance. Rules whose fixture has no annotations or
+    /// produce `Skipped` are excluded from the denominator.
+    ///
+    /// The test exits gracefully (without failure) when
+    /// `XZARDGZ_SEMGREP_RULES_DIR` is unset or points at a non-directory.
+    #[test]
+    fn test_external_corpus_at_least_90_percent_of_v1_rules_pass() {
+        let corpus_dir = match sast_corpus::semgrep_rules_dir() {
+            Some(d) => d,
+            None => return, // corpus not available, skip gracefully
+        };
+
+        let summary = evaluate_corpus_dir(&corpus_dir);
+        if summary.total == 0 {
             println!(
-                "SKIP: no v1 rules with annotated fixtures found in corpus; skipping 90% bar check"
+                "SKIP: no non-skipped v1 rules with annotated fixtures found in corpus; skipping 90% bar check"
             );
             return;
         }
 
-        let pass_rate = (passed as f64) / (total as f64) * 100.0;
-        println!("Corpus conformance: {passed}/{total} rules pass ({pass_rate:.1}%)");
-        if !failed_rules.is_empty() {
+        let baseline_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata")
+            .join("sast")
+            .join("conformance_baseline.json");
+        if baseline_path.exists() {
+            let baseline = ConformanceBaseline::from_path(&baseline_path)
+                .expect("conformance_baseline.json must be valid JSON");
+            let regressions = baseline.detect_regressions(&summary.results);
+            assert!(
+                regressions.is_empty(),
+                "corpus baseline regressions detected:\n{}",
+                regressions.join("\n")
+            );
+        }
+
+        let pass_rate = (summary.passed as f64) / (summary.total as f64) * 100.0;
+        println!(
+            "Corpus conformance: {}/{} rules pass ({pass_rate:.1}%), {} skipped",
+            summary.passed, summary.total, summary.skipped
+        );
+        if !summary.failed_rules.is_empty() {
             println!("Failed rules (first 20):");
-            for r in failed_rules.iter().take(20) {
+            for r in summary.failed_rules.iter().take(20) {
                 println!("  - {r}");
             }
         }
 
         assert!(
             pass_rate >= 90.0,
-            "corpus conformance bar not met: {pass_rate:.1}% < 90.0% ({passed}/{total} rules passed)"
+            "corpus conformance bar not met: {pass_rate:.1}% < 90.0% ({}/{} rules passed)",
+            summary.passed,
+            summary.total
         );
+    }
+
+    #[test]
+    fn test_corpus_evaluator_excludes_skipped_rules_from_denominator() {
+        let tmp = tempfile::tempdir().expect("tempdir must be creatable");
+        let dir = tmp.path().join("rust").join("lang");
+        std::fs::create_dir_all(&dir).expect("create rule dir");
+
+        // Multi-rule YAML where rule-one matches its fixture and rule-two is
+        // deferred via todoruleid (so rule-two produces Skipped).
+        let yaml = concat!(
+            "rules:\n",
+            "  - id: corpus-pass-rule\n",
+            "    message: unsafe call\n",
+            "    languages: [rust]\n",
+            "    severity: WARNING\n",
+            "    pattern: unsafe_call()\n",
+            "  - id: corpus-todo-rule\n",
+            "    message: todo call\n",
+            "    languages: [rust]\n",
+            "    severity: INFO\n",
+            "    pattern: todo_call()\n",
+        );
+        std::fs::write(dir.join("sample.yml"), yaml).expect("write yml rule");
+
+        let fixture = concat!(
+            "// ruleid: corpus-pass-rule\n",
+            "unsafe_call();\n",
+            "// todoruleid: corpus-todo-rule\n",
+            "todo_call();\n",
+        );
+        std::fs::write(dir.join("sample.rs"), fixture).expect("write sibling fixture");
+
+        let summary = evaluate_corpus_dir(tmp.path());
+        assert_eq!(summary.total, 1, "skipped rule must not enter denominator");
+        assert_eq!(summary.passed, 1);
+        assert_eq!(summary.skipped, 1);
+        assert!(summary.failed_rules.is_empty());
     }
 }

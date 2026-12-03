@@ -1373,7 +1373,7 @@ only input.
 
 | Corpus                   | Status                                                                                                                                                           |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| First-party (embedded)   | 25 rules: 23 pass, 2 skipped, 0 fail. Details in `docs/explanation/phase9_conformance_testing_implementation.md`.                                                |
+| First-party (embedded)   | 27 rules: 27 pass, 0 skipped, 0 fail. Details in `docs/explanation/phase9_conformance_testing_implementation.md`.                                                |
 | External (semgrep-rules) | Not yet measured. No numbers are recorded until a run against a local checkout has been made; the 90% exit bar is therefore not yet verified against the corpus. |
 
 To measure the external corpus, point the harness at a local checkout and run:

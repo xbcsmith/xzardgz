@@ -1,12 +1,10 @@
 # Security Review Report
 
-Generated at: 2026-12-03T15:45:05Z
+Generated at: 2026-12-03T16:02:13Z
 
 Repository: repo
 
-Workspace: 01M8Y99AJZYZVFYEDQKAA332NQ
-
-Risk band: CRITICAL
+Workspace: 01M8YA8P9XXGF28YC82GTZJEM3
 
 ## Summary
 
@@ -14,21 +12,9 @@ Primary language: Rust
 
 Frameworks: None detected
 
-Total findings: 1
-
-Findings by severity:
-
-- CRITICAL: 1
+Total findings: 0
 
 ## Findings by Category
 
-### secrets
-
-| Severity | CWE | OWASP | File | Symbol | Evidence | Impact | Remediation |
-|----------|-----|-------|------|--------|----------|--------|-------------|
-| CRITICAL | CWE-798 | A07:2021 | src/main.rs:10 |  | Possible credential reference | data exposure | use env vars |
-
-## Confidence
-
-Average confidence: 0.90
+*No findings recorded.*
 

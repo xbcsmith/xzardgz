@@ -1,6 +1,6 @@
 {
   "version": "1",
-  "generated_at": "2026-11-25",
+  "generated_at": "2026-12-03",
   "entries": {
     "regex-hardcoded-const-secret": "pass",
     "regex-hardcoded-db-url": "pass",
@@ -8,10 +8,12 @@
     "rust-aes-ecb-mode": "pass",
     "rust-blowfish-cipher": "pass",
     "rust-crc32-for-security": "pass",
+    "rust-debug-logging-env-forced": "pass",
     "rust-des-cipher": "pass",
     "rust-hardcoded-iv": "pass",
-    "rust-hardcoded-password-field": "skipped(no fixture)",
+    "rust-hardcoded-password-field": "pass",
     "rust-hardcoded-salt": "pass",
+    "rust-http-client-verbose-enabled": "pass",
     "rust-md5-usage": "pass",
     "rust-openssl-no-verify": "pass",
     "rust-pbkdf2-low-rounds": "pass",
@@ -23,7 +25,7 @@
     "rust-sha1-usage": "pass",
     "rust-shell-command-injection": "pass",
     "rust-triple-des-cipher": "pass",
-    "rust-unsafe-ffi-call": "skipped(no fixture)",
+    "rust-unsafe-ffi-call": "pass",
     "rust-unsafe-transmute": "pass",
     "rust-weak-prng": "pass",
     "rust-weak-rsa-key": "pass"
