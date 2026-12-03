@@ -19,4 +19,4 @@ rules:
       category: security
       license: Apache-2.0
       source-rule-url: https://github.com/xbcsmith/xzardgz/blob/main/src/scanner/sast/rules/crypto/rust_hardcoded_salt.yaml
-    pattern-regex: '(?i)\b(?:let\s+(?:mut\s+)?|const\s+)(?P<NAME>salt|password_salt|hash_salt|pwd_salt)\s*(?::\s*\[[^\]]*\])?\s*=\s*(?:\[[^\];]*,|\[\s*[1-9][0-9_]*(?:u8|i8)?\s*;|\[\s*0[xX][0-9a-fA-F_]*[1-9a-fA-F][0-9a-fA-F_]*(?:u8)?\s*;)'
+    pattern-regex: '(?i)\b(?:(?:let|const)\s+(?P<NAME>salt|password_salt|hash_salt|pwd_salt)\s*(?::\s*\[[^\]]*\])?\s*=\s*\[|let\s+mut\s+(?:salt|password_salt|hash_salt|pwd_salt)\s*(?::\s*\[[^\]]*\])?\s*=\s*(?:\[[^\];]*,|\[\s*[1-9][0-9_]*(?:u8|i8)?\s*;|\[\s*0[xX][0-9a-fA-F_]*[1-9a-fA-F][0-9a-fA-F_]*(?:u8)?\s*;))'

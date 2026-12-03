@@ -361,7 +361,7 @@ mod first_party_tests {
         ConformanceBaseline, RuleConformanceResult, run_rule_conformance,
     };
     use xzardgz::scanner::sast::embedded::embedded_rules;
-    use xzardgz::scanner::sast::rule::ir::CompileOutcome;
+    use xzardgz::scanner::sast::rule::ir::{CompileOutcome, RuleIr};
     use xzardgz::scanner::sast::rule::parse::parse_and_compile;
 
     use super::sast_corpus;
@@ -378,6 +378,19 @@ mod first_party_tests {
             .join("testdata")
             .join("sast")
             .join("conformance_baseline.json")
+    }
+
+    fn compile_embedded_rule(key: &str) -> RuleIr {
+        let rules = embedded_rules();
+        let yaml = rules
+            .get(key)
+            .unwrap_or_else(|| panic!("embedded rule '{key}' must exist"));
+        let outcomes = parse_and_compile(yaml)
+            .unwrap_or_else(|e| panic!("embedded rule '{key}' failed YAML parse: {e}"));
+        match outcomes.into_iter().next() {
+            Some(Ok(CompileOutcome::Compiled(ir))) => ir,
+            other => panic!("embedded rule '{key}' did not compile cleanly: {other:?}"),
+        }
     }
 
     #[test]
@@ -476,6 +489,58 @@ mod first_party_tests {
             regressions.is_empty(),
             "baseline regressions detected (rule was 'pass' in baseline but is now 'fail'):\n{}",
             regressions.join("\n")
+        );
+    }
+
+    #[test]
+    fn test_hardcoded_iv_distinguishes_immutable_and_nonzero_from_mutable_zero_buffer() {
+        let rule = compile_embedded_rule("builtin:crypto/rust_hardcoded_iv.yaml");
+        let fixture = concat!(
+            "// ruleid: rust-hardcoded-iv\n",
+            "let iv = [0u8; 16];\n",
+            "// ruleid: rust-hardcoded-iv\n",
+            "const IV: [u8; 16] = [0u8; 16];\n",
+            "// ruleid: rust-hardcoded-iv\n",
+            "let mut iv = [42u8; 16];\n",
+            "// ruleid: rust-hardcoded-iv\n",
+            "let mut nonce = [0x01; 12];\n",
+            "// ruleid: rust-hardcoded-iv\n",
+            "let mut iv = [0u8, 1u8];\n",
+            "// ok: mutable zero-initialized buffer\n",
+            "let mut iv = [0u8; 16];\n",
+            "// ok: mutable hex-zero-initialized buffer\n",
+            "let mut iv = [0x00u8; 16];\n",
+        );
+        let result = run_rule_conformance(&rule, fixture);
+        assert!(
+            result.is_pass(),
+            "rust-hardcoded-iv should flag immutable/non-zero arrays and allow mutable zero buffers, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_hardcoded_salt_distinguishes_immutable_and_nonzero_from_mutable_zero_buffer() {
+        let rule = compile_embedded_rule("builtin:crypto/rust_hardcoded_salt.yaml");
+        let fixture = concat!(
+            "// ruleid: rust-hardcoded-salt\n",
+            "let salt = [0u8; 16];\n",
+            "// ruleid: rust-hardcoded-salt\n",
+            "const SALT: [u8; 16] = [0u8; 16];\n",
+            "// ruleid: rust-hardcoded-salt\n",
+            "let mut salt = [42u8; 32];\n",
+            "// ruleid: rust-hardcoded-salt\n",
+            "let mut password_salt = [0x01; 16];\n",
+            "// ruleid: rust-hardcoded-salt\n",
+            "let mut salt = [1u8, 2u8];\n",
+            "// ok: mutable zero-initialized buffer\n",
+            "let mut salt = [0u8; 32];\n",
+            "// ok: mutable hex-zero-initialized buffer\n",
+            "let mut salt = [0x00u8; 32];\n",
+        );
+        let result = run_rule_conformance(&rule, fixture);
+        assert!(
+            result.is_pass(),
+            "rust-hardcoded-salt should flag immutable/non-zero arrays and allow mutable zero buffers, got {result:?}"
         );
     }
 
